@@ -9,12 +9,13 @@ directory (which could expose .git, untracked secrets, mounts or sockets).
 import hashlib
 import json
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from enum import StrEnum
 from pathlib import Path, PurePosixPath
 from typing import Protocol, cast
 
 from creatidy_kernel.core.execution import OperationKey
+from creatidy_kernel.core.external_artifacts import TOKEN
 from creatidy_kernel.core.verification import (
     CheckProducer,
     Evidence,
@@ -117,6 +118,19 @@ class ProductReviewDispatcher(Protocol):
     ) -> ProductReviewReceipt: ...
 
     def reconcile(self, operation: OperationKey, request_digest: str) -> ReviewLookup: ...
+
+
+@dataclass(frozen=True, slots=True)
+class ReviewProducerBinding:
+    """Credential-free identity of an owner-configured review transport."""
+
+    reviewer_id: str
+    version: str
+    scope: str
+
+    def __post_init__(self) -> None:
+        if any(type(value) is not str or not TOKEN.fullmatch(value) for value in asdict(self).values()):
+            raise ValueError("bounded review producer identity, version and scope required")
 
 
 class ProductReviewStatus(StrEnum):
@@ -352,9 +366,13 @@ def _review_outcome(
     return status, evidence
 
 
-def _validate_review_receipt(request: ProductReviewRequest, receipt: ProductReviewReceipt) -> None:
+def _validate_review_receipt(
+    request: ProductReviewRequest, receipt: ProductReviewReceipt, binding: ReviewProducerBinding | None
+) -> None:
     if type(receipt) is not ProductReviewReceipt or (
-        receipt.request_digest != request.input_digest or receipt.subject != request.subject
+        receipt.request_digest != request.input_digest
+        or receipt.subject != request.subject
+        or (binding is not None and receipt.reviewer_id != binding.reviewer_id)
     ):
         raise ValueError("product review receipt differs from the exact request subject")
 
@@ -367,8 +385,11 @@ def dispatch_product_review(
     now: int,
     lease_seconds: int = 60,
     delivery: Callable[[str, int], int] | None = None,
+    producer_binding: ReviewProducerBinding | None = None,
 ) -> ProductReviewResult:
     """Persist review intent and receipt; reconcile uncertain delivery before retry."""
+    if producer_binding is not None and getattr(dispatcher, "binding", None) != producer_binding:
+        raise ValueError("review transport differs from the approved producer binding")
     request_bytes = _review_request_bytes(request)
     operation_id = product_review_operation_id(request)
     program_id = store.work_program_for_attempt(request.author_attempt_id)
@@ -389,6 +410,7 @@ def dispatch_product_review(
             "input": request.input_digest,
             "kind": "product-review",
             "subject": _subject_data(request.subject),
+            **({} if producer_binding is None else {"producer_binding": asdict(producer_binding)}),
         },
     )
     stored_request = store.find_artifact(operation_id, "review-request")
@@ -400,7 +422,7 @@ def dispatch_product_review(
     operation = store.operation(operation_id)
     if receipt_bytes is not None:
         receipt = decode_product_review_receipt(receipt_bytes)
-        _validate_review_receipt(request, receipt)
+        _validate_review_receipt(request, receipt, producer_binding)
         if operation.status in {"dispatched", "unknown"}:
             operation = store.observe(
                 operation_id,
@@ -431,7 +453,7 @@ def dispatch_product_review(
             return ProductReviewResult(ProductReviewStatus.UNKNOWN, operation, None, None)
         if lookup.status is ReviewLookupStatus.FOUND:
             receipt = cast(ProductReviewReceipt, lookup.receipt)
-            _validate_review_receipt(request, receipt)
+            _validate_review_receipt(request, receipt, producer_binding)
             receipt_data = _receipt_bytes(receipt)
             reference = store.finalize_artifact(operation_id, "review-receipt", receipt_data)
             operation = store.reconcile(
@@ -470,7 +492,7 @@ def dispatch_product_review(
         store.record_transport(operation_id, fence, False)
         operation = store.observe(operation_id, fence, f"product-review-unknown:{fence}", "unknown")
         return ProductReviewResult(ProductReviewStatus.UNKNOWN, operation, None, None)
-    _validate_review_receipt(request, receipt)
+    _validate_review_receipt(request, receipt, producer_binding)
     store.record_transport(operation_id, fence, True)
     receipt_data = _receipt_bytes(receipt)
     reference = store.finalize_artifact(operation_id, "review-receipt", receipt_data)
@@ -499,6 +521,7 @@ class DurableProductReviewChecks:
         clock: Callable[[], int],
         lease_seconds: int = 60,
         delivery: Callable[[str, int], int] | None = None,
+        producer_binding: ReviewProducerBinding | None = None,
     ) -> None:
         self.store = store
         self.checks = checks
@@ -506,6 +529,7 @@ class DurableProductReviewChecks:
         self.dispatcher = dispatcher
         self.clock = clock
         self.delivery = delivery
+        self.producer_binding = producer_binding
         self.lease_seconds = lease_seconds
         self.last_result: ProductReviewResult | None = None
 
@@ -525,6 +549,7 @@ class DurableProductReviewChecks:
             now=now,
             lease_seconds=self.lease_seconds,
             delivery=self.delivery,
+            producer_binding=self.producer_binding,
         )
         self.last_result = result
         return result.evidence

@@ -171,6 +171,144 @@ with SQLiteProgramStore(Path(sys.argv[1])) as store:
     assert store.artifact('legacy-evidence', 'original') == b'synthetic retained original bytes'
 """
 
+CREATE_ACCEPTED_GIT = """
+import sys
+from dataclasses import replace
+from pathlib import Path
+from creatidy_kernel.adapters.fixed_allocator import FixedAllocator
+from creatidy_kernel.adapters.reference import (
+    POLICY, DurableReferenceRuntime, ReferenceCollector, prepare_reference_directory,
+    reference_commit, reference_git, reference_request, reference_spec,
+)
+from creatidy_kernel.adapters.sqlite_store import SQLiteProgramStore
+from creatidy_kernel.core.deadlines import BootClockReading
+from creatidy_kernel.core.domain import ActivateProgram
+from creatidy_kernel.core.execution import TrustMode, WorkspaceHandle, WorkspaceSpec
+from creatidy_kernel.core.resources import Allocation
+from creatidy_kernel.core.verification import EvidenceSubject, ProductReviewReceipt, ProductReviewVerdict
+from creatidy_kernel.core.work_budget import WorkBudgetPolicy
+from creatidy_kernel.ports.application import advance_work_unit
+
+class Reviewer:
+    def dispatch(self, operation, request, *, fence):
+        assert operation.operation_id.startswith('product-review:') and fence == 1
+        assert type(request.subject) is EvidenceSubject
+        return ProductReviewReceipt('historical-review', request.input_digest, request.subject,
+            'offline-reviewer', 'offline-cold-session', ProductReviewVerdict.APPROVE, (), 100, 105)
+
+    def reconcile(self, operation, request_digest):
+        raise AssertionError('unexpected review reconciliation during fixture creation')
+
+path = Path(sys.argv[1])
+repository = prepare_reference_directory(path.parent)
+base = reference_commit(repository, b'')
+def clock():
+    return BootClockReading(100, 1000000000, 'installed-schema-7-boot')
+
+with (
+    SQLiteProgramStore(path, boot_clock=clock) as store,
+    SQLiteProgramStore(path.parent / 'runtime.sqlite3', boot_clock=clock) as runtime,
+):
+    assert store.startup_evidence.schema_version == 7
+    budget = WorkBudgetPolicy.basic(2, 2, verifications=4, retained_bytes=65536)
+    program = store.accept_work_budget(reference_spec(), 'create', 'offline-project', budget, budget, 110,
+        records=(('reference:mode', {'mode': 'offline'}, None),))
+    program = store.admit('reference', 'activate', ActivateProgram(program.revision, 'owner'))
+    workspace = WorkspaceHandle('workspace:first', WorkspaceSpec(str(repository), base, (),
+        'reference:v1', 'synthetic', TrustMode.TRUSTED_DEVELOPMENT))
+    status = advance_work_unit(store, program, 'first',
+        allocator=FixedAllocator(Allocation('fake', 'local', 'deterministic', frozenset({'reference'}),
+            128, 'offline schema-7 fixture')),
+        runtime=DurableReferenceRuntime(runtime), workspace=workspace,
+        collector=ReferenceCollector(runtime, store, repository, base),
+        policy=replace(POLICY, reviewer_required=True), now=100, product_reviewer=Reviewer())
+    assert status == 'accepted', status
+    head = reference_request(store, 'acceptance:reference:first')['head']
+
+# Same accepted content and same base, but a genuinely different Git identity.
+tree = reference_git(repository, 'rev-parse', f'{head}^{{tree}}')
+print(reference_git(repository, 'commit-tree', tree, '-p', base, data=b'Different Git subject'))
+"""
+
+READ_ACCEPTED_GIT = """
+import hashlib, json, sys
+from dataclasses import asdict, replace
+from pathlib import Path
+from creatidy_kernel.adapters.reference import POLICY, reference_export, reference_git, reference_request
+from creatidy_kernel.adapters.sqlite_codec import program_from_json
+from creatidy_kernel.adapters.sqlite_store import SQLiteProgramStore
+from creatidy_kernel.core.domain import StaleRevision, TrustedSatisfaction, WorkUnitStatus
+from creatidy_kernel.core.execution import Artifact, ArtifactManifest, Candidate
+from creatidy_kernel.core.verification import (
+    AcceptedResult, CandidateResult, Evidence, EvidenceSubject, ProductReviewRequest, ProductReviewVerdict,
+    admit_accepted, validate_product_review,
+)
+from creatidy_kernel.ports.verification import decode_product_review_receipt, product_review_operation_id
+
+path, schema, changed_head = Path(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
+with SQLiteProgramStore(path) as store:
+    assert store.startup_evidence.schema_version == schema
+    attempt_id = 'reference:first'
+    program = store.load('reference')
+    attempt = program.attempt(attempt_id)
+    assert program.state('first').status is WorkUnitStatus.SATISFIED
+    satisfaction, = program.satisfactions
+    assert satisfaction.source_attempt_id == attempt_id
+    acceptance = reference_request(store, f'acceptance:{attempt_id}')
+    assert set(acceptance) == {'base', 'head', 'manifest', 'name', 'operation'}
+    assert acceptance['operation'] == f'runtime:{attempt_id}'
+    raw = store.artifact(acceptance['operation'], acceptance['name'])
+    assert acceptance['manifest'] == 'sha256:' + hashlib.sha256(raw).hexdigest()
+    manifest = json.loads(raw)
+    subject = EvidenceSubject(**manifest['subject'])
+    repository = Path(subject.repository)
+    assert repository == path.parent / 'repository'
+    assert (subject.base_revision, subject.head_revision) == (acceptance['base'], acceptance['head'])
+    assert subject.attempt_digest == attempt.spec.digest and subject.spec_digest == program.spec.digest
+    proposal = manifest['candidate']
+    workspace = proposal['publication']['artifacts']
+    collected = ArtifactManifest(workspace['workspace_key'], tuple(Artifact(**a) for a in workspace['artifacts']))
+    candidate = CandidateResult(proposal['candidate_id'], Candidate(attempt_id, attempt.spec.digest, collected),
+        tuple(tuple(pair) for pair in proposal['outputs']))
+    policy = replace(POLICY, reviewer_required=True)
+    evidence = tuple(Evidence(**(row | {'subject': EvidenceSubject(**row['subject'])}))
+        for row in manifest['evidence'])
+    assert tuple(check.check for check in evidence) == ('exact-content', 'independent_review')
+    request = ProductReviewRequest(candidate, subject, attempt_id, attempt.actor_id, policy.reference)
+    review_id = product_review_operation_id(request)
+    assert store.operation(review_id).status == 'accepted'
+    receipt = decode_product_review_receipt(store.artifact(review_id, 'review-receipt'))
+    assert type(receipt.subject) is EvidenceSubject and receipt.verdict is ProductReviewVerdict.APPROVE
+    assert validate_product_review(request, receipt) == evidence[-1]
+
+    # Revalidate against the actual pre-acceptance revision, not the already satisfied WorkUnit.
+    prior = program_from_json(store.history('reference')[-2].facts_json)
+    fact = TrustedSatisfaction(**(asdict(satisfaction) | {
+        'output_bindings': satisfaction.output_bindings, 'record_order': 0,
+    }))
+    accepted = AcceptedResult(candidate, subject, evidence, policy.reference, fact)
+    assert json.loads(json.dumps(asdict(accepted))) == manifest
+    git = dict(repository=subject.repository, base_revision=subject.base_revision)
+    assert admit_accepted(prior, accepted, collected, policy, **git,
+        head_revision=subject.head_revision, now=100) == program
+    if schema == 8:
+        assert changed_head != subject.head_revision
+        for head in (subject.head_revision, changed_head):
+            assert reference_git(repository, 'rev-parse', f'{head}^') == subject.base_revision
+        assert reference_git(repository, 'rev-parse', f'{changed_head}^{{tree}}') == reference_git(
+            repository, 'rev-parse', f'{subject.head_revision}^{{tree}}')
+        try:
+            admit_accepted(prior, accepted, collected, policy, **git, head_revision=changed_head, now=100)
+        except StaleRevision as error:
+            assert str(error) == 'accepted result lacks current exact-subject evidence'
+        else:
+            raise AssertionError('historical acceptance authorized a changed Git head')
+        assert validate_product_review(replace(request, subject=replace(subject, head_revision=changed_head)),
+            receipt) is None
+
+    print(json.dumps({'reference': reference_export(store), 'review': asdict(receipt)}, sort_keys=True))
+"""
+
 REFUSE_FUTURE = """
 import sys
 from pathlib import Path
@@ -617,7 +755,31 @@ def check_schema_fence(new_python: Path, fixture: Path, schema: int, pin: str) -
     fixture.mkdir()
     old_python = install_pinned_reader(fixture, commit_id=pin)
     path = fixture / "synthetic.sqlite3"
-    subprocess.run([str(old_python), "-I", "-c", CREATE_LEGACY, str(path), str(schema)], cwd=fixture, check=True)
+    changed_head = ""
+    if schema == 7:
+        changed_head = subprocess.run(
+            [str(old_python), "-I", "-c", CREATE_ACCEPTED_GIT, str(path)],
+            cwd=fixture,
+            check=True,
+            stdout=subprocess.PIPE,
+            text=True,
+        ).stdout.strip()
+    else:
+        subprocess.run([str(old_python), "-I", "-c", CREATE_LEGACY, str(path), str(schema)], cwd=fixture, check=True)
+
+    def read_git(python: Path, expected_schema: int) -> bytes:
+        return subprocess.run(
+            [str(python), "-I", "-c", READ_ACCEPTED_GIT, str(path), str(expected_schema), changed_head],
+            cwd=fixture,
+            check=True,
+            stdout=subprocess.PIPE,
+        ).stdout
+
+    def artifact_bytes() -> dict[str, bytes]:
+        return {blob.name: blob.read_bytes() for blob in fixture.joinpath(path.name + ".artifacts").iterdir()}
+
+    original_artifacts = artifact_bytes()
+    original_read = read_git(old_python, 7) if schema == 7 else None
     with closing(sqlite3.connect(path)) as original:
         before = tuple(original.iterdump())
     script = (
@@ -630,25 +792,43 @@ def check_schema_fence(new_python: Path, fixture: Path, schema: int, pin: str) -
         if (
             tuple(interrupted.iterdump()) != before
             or interrupted.execute("PRAGMA user_version").fetchone()[0] != schema
+            or artifact_bytes() != original_artifacts
         ):
             raise RuntimeError("interrupted upgrade changed original state")
+    if original_read is not None and read_git(old_python, 7) != original_read:
+        raise RuntimeError("interrupted upgrade changed historical Git acceptance reads")
     backups = sorted(fixture.glob(path.name + f".pre-schema-{schema + 1}-*"))
     if len(backups) != 1:
         raise RuntimeError("upgrade did not retain the original backup")
-    subprocess.run([str(new_python), "-I", "-c", OPEN_CURRENT, str(path)], cwd=fixture, check=True)
+    if original_read is None:
+        subprocess.run([str(new_python), "-I", "-c", OPEN_CURRENT, str(path)], cwd=fixture, check=True)
+    else:
+        for phase in ("upgrade", "reopen"):
+            if read_git(new_python, 8) != original_read:
+                raise RuntimeError(f"schema-8 {phase} changed historical Git acceptance reads")
     if sorted(fixture.glob(path.name + f".pre-schema-{schema + 1}-*")) != backups:
         raise RuntimeError("upgrade did not reuse its backup")
     with closing(sqlite3.connect(path)) as upgraded:
         after = tuple(upgraded.iterdump())
-        if after != before or upgraded.execute("PRAGMA user_version").fetchone()[0] != 8:
-            raise RuntimeError("schema-8 upgrade changed original rows")
+        if (
+            after != before
+            or upgraded.execute("PRAGMA user_version").fetchone()[0] != 8
+            or artifact_bytes() != original_artifacts
+        ):
+            raise RuntimeError("schema-8 upgrade changed original rows or artifact bytes")
     marker = fixture / "forbidden-effect"
     subprocess.run([str(old_python), "-I", "-c", REFUSE_DOWNGRADE, str(path), str(marker)], cwd=fixture, check=True)
     with closing(sqlite3.connect(path)) as refused:
-        if tuple(refused.iterdump()) != after or refused.execute("PRAGMA user_version").fetchone()[0] != 8:
+        if (
+            tuple(refused.iterdump()) != after
+            or refused.execute("PRAGMA user_version").fetchone()[0] != 8
+            or artifact_bytes() != original_artifacts
+        ):
             raise RuntimeError(f"schema-{schema} reader changed schema-8 state")
     if marker.exists():
         raise RuntimeError(f"schema-{schema} reader dispatched after downgrade")
+    if schema == 7:
+        print("Installed schema-7 Git acceptance preserved across schema 8; changed head and downgrade refused.")
 
 
 def main(new_python: Path, storage_root: Path, prepared_ordinary: Path | None = None) -> None:
@@ -743,7 +923,7 @@ def main(new_python: Path, storage_root: Path, prepared_ordinary: Path | None = 
                 raise RuntimeError("empty database unexpectedly has a schema version")
         subprocess.run([str(new_python), "-I", "-c", OPEN_EMPTY, str(empty)], cwd=future, check=True)
         unversioned = future / "unversioned-nonempty.sqlite3"
-        subprocess.run([str(new_python), "-I", "-c", CREATE_LEGACY, str(unversioned), "7"], cwd=future, check=True)
+        subprocess.run([str(new_python), "-I", "-c", CREATE_LEGACY, str(unversioned), "8"], cwd=future, check=True)
         with closing(sqlite3.connect(unversioned)) as connection:
             connection.execute("PRAGMA user_version=0")
             connection.commit()
@@ -753,7 +933,7 @@ def main(new_python: Path, storage_root: Path, prepared_ordinary: Path | None = 
             if tuple(connection.iterdump()) != before or connection.execute("PRAGMA user_version").fetchone()[0] != 0:
                 raise RuntimeError("unversioned nonempty refusal changed original records")
         path = future / "future.sqlite3"
-        subprocess.run([str(new_python), "-I", "-c", CREATE_LEGACY, str(path), "7"], cwd=future, check=True)
+        subprocess.run([str(new_python), "-I", "-c", CREATE_LEGACY, str(path), "8"], cwd=future, check=True)
         with closing(sqlite3.connect(path)) as connection:
             connection.execute("PRAGMA user_version=999")
             connection.commit()

@@ -64,6 +64,7 @@ from creatidy_kernel.ports.verification import (
     DurableProductReviewChecks,
     ProductReviewDispatcher,
     ProductReviewStatus,
+    ReviewProducerBinding,
     product_review_operation_id,
 )
 
@@ -751,6 +752,7 @@ def receive_candidate(
     owner_required: bool = False,
     owner_decision: OwnerCandidateDecision | None = None,
     external_producers: frozenset[str] | None = None,
+    review_producer_binding: ReviewProducerBinding | None = None,
 ) -> str:
     """Shared candidate reception, irrespective of cooperative or managed handoff.
 
@@ -768,6 +770,8 @@ def receive_candidate(
         raise ValueError("explicit candidate owner acceptance is supported only for external subjects")
     if external != (external_producers is not None):
         raise ValueError("external candidate requires owner-bound verification and review producers")
+    if external and policy.reviewer_required and (review_producer_binding is None or product_reviewer is None):
+        raise ValueError("external candidate requires an approved review transport binding")
     outputs = collection.outputs if external else tuple((name, artifact_path) for name in sorted(unit.outputs))
     repository, base, head = (
         (None, None, None) if external else (collection.repository, collection.base, collection.head)
@@ -810,6 +814,7 @@ def receive_candidate(
             product_reviewer,
             clock=decision_clock,
             delivery=review_delivery,
+            producer_binding=review_producer_binding,
         )
         checks = review_checks
     result = verify_candidate(

@@ -37,7 +37,7 @@ from creatidy_kernel.core.work_budget import WorkBudgetPolicy, WorkKind
 from creatidy_kernel.ports.application import OwnerCandidateDecision
 from creatidy_kernel.ports.ordinary import OrdinaryHandoff, OrdinaryProgram, OrdinaryWorkClient
 from creatidy_kernel.ports.ownership import WorkOwnership
-from creatidy_kernel.ports.verification import ReviewLookup, ReviewLookupStatus
+from creatidy_kernel.ports.verification import ReviewLookup, ReviewLookupStatus, ReviewProducerBinding
 
 pytest_plugins = ["test_sqlite_store"]
 
@@ -46,13 +46,18 @@ WORKER = Principal("worker", "worker")
 PROFILE = encode(
     {"harness": "kilo-pull", "provider": None, "model": None, "effort": None, "trust": "trusted_development"}
 )
+REVIEW_BINDING = ReviewProducerBinding("cold-reviewer", "1", "fixture-project")
 
 
 class Review:
-    def __init__(self, deadline: int, clock: Callable[[], int]) -> None:
+    def __init__(
+        self, deadline: int, clock: Callable[[], int], binding: ReviewProducerBinding = REVIEW_BINDING
+    ) -> None:
         self.authority_deadline = deadline
         self.clock = clock
+        self.binding = binding
         self.calls = 0
+        self.lookups = 0
         self.unknown = False
         self.result: ProductReviewReceipt | None = None
 
@@ -79,6 +84,7 @@ class Review:
         return self.result
 
     def reconcile(self, operation: OperationKey, request_digest: str) -> ReviewLookup:
+        self.lookups += 1
         result = self.result
         if (
             self.unknown
@@ -125,6 +131,8 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path) -> None:
     (custody_root / "sha256").mkdir()
     source = source_root / "readings.json"
     source.write_bytes(b"[11,13,18]")
+    settings = source_root / "settings.json"
+    settings.write_bytes(b'{"version":1}')
     selected = DriverSubject(
         DriverBinding(
             "knowledge", "local-documents", "1", "https://knowledge.example", "t", "n", "file-snapshot-v1", "read"
@@ -136,6 +144,7 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path) -> None:
     now = 100
     deadline = now + 200
     can_read = True
+    slow_second_source = False
 
     def clock() -> int:
         return now
@@ -143,18 +152,28 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path) -> None:
     def boot_clock() -> BootClockReading:
         return BootClockReading(now, now * 1_000_000_000, "synthetic-original-boot")
 
-    knowledge = LocalDocumentKnowledge(selected.binding, source_root, clock, lambda _subject, _now: can_read)
+    class DelayedKnowledge(LocalDocumentKnowledge):
+        def content(self, key: str, revision: str) -> DriverFact:
+            nonlocal now
+            if slow_second_source and key == settings.name:
+                now += self.ttl + 1
+            return super().content(key, revision)
+
+    knowledge = DelayedKnowledge(selected.binding, source_root, clock, lambda _subject, _now: can_read)
     custody = LocalArtifactCustody(custody_root, "fixture-custody", lambda _: can_read)
     plan = ArtifactPlan(
         (
-            ArtifactStage("dataset", "Aggregate pinned readings", (), ("readings",), ("dataset",), True),
+            ArtifactStage("dataset", "Aggregate pinned readings", (), ("readings", "settings"), ("dataset",), True),
             ArtifactStage("report", "Summarize the accepted dataset", ("dataset",), ("dataset",), ("report",), True),
             ArtifactStage(
                 "image", "Render the accepted report", ("dataset", "report"), ("dataset", "report"), ("image",), False
             ),
             ArtifactStage("unrelated", "Produce an independent note", (), (), ("note",), False),
         ),
-        (("readings", selected),),
+        (
+            ("readings", selected),
+            ("settings", replace(selected, key=settings.name, revision="sha256:" + digest(settings.read_bytes()))),
+        ),
     )
     ref = PolicyReference("fixture-external", "1", digest(b"fixture-policy-v1"))
     work = WorkBudgetPolicy(tuple((kind, 16) for kind in WorkKind), 8, 4_000_000)
@@ -212,14 +231,17 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path) -> None:
             execution_profile=PROFILE,
             artifact_binding=workspace.artifact_binding,
             knowledge=knowledge,
+            review_binding=REVIEW_BINDING,
         )
         worker = WorkOwnership(store, WORKER, owned, mode=HandoffMode.PULL, profile=COOPERATIVE_PROFILE)
         control = WorkOwnership(store, OWNER, owned, mode=HandoffMode.PULL, profile=COOPERATIVE_PROFILE)
         return app, workspace, worker, control
 
-    def bind(store: SQLiteProgramStore, name: str, *, create: bool = True) -> OrdinaryWorkClient:
+    def bind(
+        store: SQLiteProgramStore, name: str, *, create: bool = True, approval: str = "fixture-go"
+    ) -> OrdinaryWorkClient:
         app, workspace, worker, control = setup(store, name, create=create)
-        return app.client(app.recover("fixture-go"), WORKER, workspace, worker, control, review)
+        return app.client(app.recover(approval), WORKER, workspace, worker, control, review)
 
     def decision(
         store: SQLiteProgramStore, client: OrdinaryWorkClient, handoff: OrdinaryHandoff, key: str, accept: bool
@@ -247,6 +269,11 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path) -> None:
         with pytest.raises(IntakeRefused, match="managed push unavailable"):
             app.client(approved, WORKER, workspace, managed, control, review)
         client = app.client(approved, WORKER, workspace, worker, control, review)
+        slow_second_source = True
+        with pytest.raises(ValueError, match="external fact unavailable or stale"):
+            client.request("expired-cut", lease_seconds=100, work_unit="dataset")
+        assert not store.load("sensor").attempts
+        slow_second_source = False
         dataset_work = client.request("dataset", lease_seconds=100, work_unit="dataset")
         assert client.start(dataset_work) is None
         pinned = client.read_artifact_input(dataset_work, "readings")
@@ -283,6 +310,7 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path) -> None:
         assert review.calls == 1 and len(checks_seen) == 1
         with pytest.raises(IntakeRefused):
             client.decide_artifact(OWNER, dataset_work, replace(vote, accept=False))
+        client.control.release(dataset_work.claim, evidence="accepted dataset workspace settled")
 
         report = bind(store, "report-first")
         report_work = report.request("report", work_unit="report", lease_seconds=100)
@@ -292,12 +320,30 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path) -> None:
         review.unknown = True
         assert _settle(report, report_work, "report-first-settled") == "review_unknown"
         assert report.report(report_work) == "review_unknown" and review.calls == 2
-        unrelated = bind(store, "note")
-        note = unrelated.request("note", work_unit="unrelated", lease_seconds=100)
-        unrelated.start(note)
+        review_id = review.result.review_id if review.result is not None else "missing"
+        original_review = store.operation(review_id)
+        review_intent = object_from(encode(object_from(original_review.request_json.encode())["request"]))
+        assert review_intent["producer_binding"] == {
+            "reviewer_id": "cold-reviewer",
+            "scope": "fixture-project",
+            "version": "1",
+        }
+
+    with SQLiteProgramStore(db, boot_clock=boot_clock) as store:
+        report = bind(store, "report-first", create=False)
         review.unknown = False
         now += 61  # The original dispatch lease elapsed, not a new delivery authorization.
-        assert report.report(report_work) == "rejected" and review.calls == 2
+        replacement = Review(deadline, clock, replace(REVIEW_BINDING, version="2"))
+        app, workspace, worker, control = setup(store, "report-first", create=False)
+        with pytest.raises(IntakeRefused):
+            app.client(report.approved, WORKER, workspace, worker, control, replacement)
+        report.reviewer = replacement
+        with pytest.raises(ValueError, match="approved producer binding"):
+            report.report(report_work)
+        assert replacement.calls == replacement.lookups == 0 and store.operation(review_id) == original_review
+        report.reviewer = review
+        assert report.report(report_work) == "rejected" and review.calls == 2 and review.lookups == 1
+        assert store.operation(review_id).attempts == 1
         report.control.release(report_work.claim, evidence="settled descriptor workspace retained")
         repair = bind(store, "report-repair")
         repaired = repair.request(
@@ -331,6 +377,14 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path) -> None:
             == "accepted"
         )
         assert len(store.load("sensor").satisfactions) == 2
+        final_report.control.release(final_work.claim, evidence="accepted report workspace settled")
+        source.write_bytes(b"[0]")
+        unrelated = bind(store, "note")
+        note = unrelated.request("note", work_unit="unrelated", lease_seconds=100)
+        unrelated.start(note)
+        _submit(unrelated, note, "note", _publish(custody_root, b"Independent note"))
+        assert _settle(unrelated, note, "note-settled") == "accepted"
+        source.write_bytes(raw)
 
     with SQLiteProgramStore(db, boot_clock=boot_clock) as store:
         render = bind(store, "image")
@@ -352,14 +406,52 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path) -> None:
         image = _publish(custody_root, b"P1\n2 2\n0 1\n1 0\n")
         _submit(render, image_work, "image", image)
         assert _settle(render, image_work, "image-settled") == "accepted"
-        assert len(store.load("sensor").satisfactions) == 3
+        assert len(store.load("sensor").satisfactions) == 4
         assert store.history("sensor")[: len(after_reopen)] == after_reopen
-        assert review.calls == 5
+        assert review.calls == 6
         assert store.operation(dataset_work.claim.operation_id).attempts == 0
+        render.control.release(image_work.claim, evidence="accepted image workspace settled")
         path.unlink()
         _publish(custody_root, report_bytes)
         with pytest.raises(IntakeRefused, match="replaced"):
             render.workspace.restore(image_work.attempt)
+
+        changed = replace(
+            plan, stages=(replace(plan.stages[0], method="Use a fresh aggregation method"), *plan.stages[1:])
+        )
+        proposal = render.application.propose_artifacts("sensor", "Synthetic sensor summary", changed)
+        render.application.approve(proposal, decision_id="fixture-amendment", expires_at=deadline)
+
+    with SQLiteProgramStore(db, boot_clock=boot_clock) as store:
+        amended = bind(store, "amended-dataset", approval="fixture-amendment")
+        with pytest.raises(IntakeRefused, match="specification differs"):
+            amended.application.recover("fixture-go")
+        assert store.find_operation(f"acceptance:{dataset_work.attempt.attempt_id}") is not None
+        with pytest.raises(IntakeRefused):
+            amended.decide_artifact(OWNER, dataset_work, vote)
+        for blocked in ("report", "unrelated"):
+            with pytest.raises(IntakeRefused, match="no ready obligation"):
+                amended.request(f"amended-{blocked}", work_unit=blocked, lease_seconds=20)
+        new_dataset = amended.request("amended-dataset", work_unit="dataset", lease_seconds=100)
+        assert (
+            new_dataset.attempt.remediation_of is None
+            and new_dataset.attempt.spec_digest != dataset_work.attempt.spec_digest
+        )
+        amended.start(new_dataset)
+        revised_bytes = b'{"sum":43,"type":"synthetic-dataset"}'
+        _submit(amended, new_dataset, "dataset", _publish(custody_root, revised_bytes))
+        assert _settle(amended, new_dataset, "amendment-settled") == "awaiting_owner_acceptance"
+        with pytest.raises(IntakeRefused, match="no ready obligation"):
+            amended.request("amended-premature-report", work_unit="report", lease_seconds=20)
+        assert (
+            amended.decide_artifact(OWNER, new_dataset, decision(store, amended, new_dataset, "amendment-vote", True))
+            == "accepted"
+        )
+        next_report = bind(store, "amended-report", approval="fixture-amendment")
+        updated_report = next_report.request("amended-report", work_unit="report", lease_seconds=20)
+        next_report.start(updated_report)
+        assert next_report.read_artifact_input(updated_report, "dataset") == revised_bytes
+        assert store.load("sensor").state("unrelated").satisfaction_id == f"accepted:{note.attempt.attempt_id}"
 
 
 @pytest.mark.parametrize("change", ["digest", "missing", "symlink", "hardlink", "permission", "mutable", "scope"])
