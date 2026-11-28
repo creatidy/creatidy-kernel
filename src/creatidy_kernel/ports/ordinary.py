@@ -1014,7 +1014,10 @@ class OrdinaryProgram:
         return OrdinaryApproval(proposal, self.policy.digest, decision_id, expires_at, program)
 
     def activate(self, approved: OrdinaryApproval) -> Program:
-        self.check(approved, check_sources=False)
+        if approved.proposal.artifact_plan is None:
+            self.check(approved)
+        else:
+            self.check_artifact_approval(approved, check_sources=False)
         program = self.store.load(approved.program.program_id)
         if program.status.value in {"active", "completed"}:
             return program
@@ -1059,7 +1062,19 @@ class OrdinaryProgram:
             expected_revision=expected_revision,
         )
 
-    def check(self, approved: OrdinaryApproval, *, work_unit: str | None = None, check_sources: bool = True) -> None:
+    def check(self, approved: OrdinaryApproval) -> None:
+        self._check_approval(approved)
+
+    def check_artifact_approval(
+        self, approved: OrdinaryApproval, *, work_unit: str | None = None, check_sources: bool = True
+    ) -> None:
+        if approved.proposal.artifact_plan is None:
+            raise IntakeRefused("artifact approval required")
+        self._check_approval(approved, work_unit=work_unit, check_sources=check_sources)
+
+    def _check_approval(
+        self, approved: OrdinaryApproval, *, work_unit: str | None = None, check_sources: bool = True
+    ) -> None:
         key = f"ordinary-program:approval:{approved.decision_id}"
         if any(
             cut.obligation is not None and cut.obligation.decision_reference != approved.decision_id
@@ -1145,6 +1160,12 @@ class OrdinaryWorkClient:
         self.application, self.approved, self.principal = application, approved, principal
         self.workspace, self.worker, self.control, self.reviewer = workspace, worker, control, reviewer
 
+    def _check_work(self, work_unit: str | None = None, *, check_sources: bool = True) -> None:
+        if self.approved.proposal.artifact_plan is None:
+            self.application.check(self.approved)
+        else:
+            self.application.check_artifact_approval(self.approved, work_unit=work_unit, check_sources=check_sources)
+
     def request(
         self,
         command_key: str,
@@ -1167,7 +1188,7 @@ class OrdinaryWorkClient:
         prior = next((item for item in program.attempts if item.attempt_id == attempt_id), None)
         saved_revision = None
         if prior is None:
-            app.check(approved, check_sources=not artifact_profile)
+            self._check_work(check_sources=False)
             program = app.store.load(approved.program.program_id)
             if expected_revision is not None and expected_revision != program.revision:
                 raise IntakeRefused("caller expected revision is stale")
@@ -1240,7 +1261,7 @@ class OrdinaryWorkClient:
             )
             if artifact_profile:
                 self.workspace.restore(attempt)
-                app.check(approved, work_unit=unit_id)
+                self._check_work(unit_id)
             saved_revision = app.store.find_artifact(f"ordinary-client:{attempt_id}", "revision")
             revision = program.revision if saved_revision is None else int(saved_revision)
         else:
@@ -1265,7 +1286,7 @@ class OrdinaryWorkClient:
         if prior is not None and prior.status.value == "prepared" and app.store.find_ordinary_preparation(claim):
             return OrdinaryHandoff(attempt, claim)  # Historical result only; no authority is renewed.
         if prior is None or prior.status.value == "prepared":
-            app.check(approved, work_unit=attempt.work_unit_id)
+            self._check_work(attempt.work_unit_id)
             claim_revision = None if expected_revision is None else revision + 1
             self.worker.check_current(claim, expected_revision=claim_revision)
             subject = self.workspace.initialize(
@@ -1274,7 +1295,7 @@ class OrdinaryWorkClient:
             if self.control.observe(claim) != subject:
                 raise IntakeRefused("prepared workspace changed before owner admission")
             if artifact_profile:
-                app.check(approved, work_unit=attempt.work_unit_id)
+                self._check_work(attempt.work_unit_id)
             app.store.accept_ordinary_preparation(claim, app.owner.actor_id, subject, expected_revision=claim_revision)
         return OrdinaryHandoff(attempt, claim)
 
@@ -1285,14 +1306,14 @@ class OrdinaryWorkClient:
                 raise IntakeRefused("caller expected revision is invalid")
             if app.store.load(handoff.attempt.program_id).revision != expected_revision:
                 raise IntakeRefused("caller expected revision is stale")
-        app.check(self.approved, work_unit=handoff.attempt.work_unit_id, check_sources=False)
+        self._check_work(check_sources=False)
         if self.approved.proposal.artifact_plan is not None:
             self._check_artifact_handoff(handoff)
             self.worker.check_current(handoff.claim, expected_revision=expected_revision)
         self.control.observe(handoff.claim)
         self.workspace.restore(handoff.attempt)
         if self.approved.proposal.artifact_plan is not None:
-            app.check(self.approved, work_unit=handoff.attempt.work_unit_id)
+            self._check_work(handoff.attempt.work_unit_id)
         if handoff.claim.mode is HandoffMode.MANAGED:
             self.worker.witness(handoff.claim, "start", expected_revision=expected_revision)
         program = app.store.load(handoff.attempt.program_id)
@@ -1311,7 +1332,7 @@ class OrdinaryWorkClient:
         )
 
     def context(self, handoff: OrdinaryHandoff) -> bytes:
-        self.application.check(self.approved, work_unit=handoff.attempt.work_unit_id)
+        self._check_work(handoff.attempt.work_unit_id)
         self.worker.observe(handoff.claim)
         if self.approved.proposal.artifact_plan is not None:
             self._check_artifact_handoff(handoff)
@@ -1349,7 +1370,7 @@ class OrdinaryWorkClient:
     def renew(
         self, command_key: str, handoff: OrdinaryHandoff, *, lease_seconds: int, expected_revision: int | None = None
     ) -> int:
-        self.application.check(self.approved, work_unit=handoff.attempt.work_unit_id)
+        self._check_work(handoff.attempt.work_unit_id)
         return self.worker.renew(
             command_key, handoff.claim, lease_seconds=lease_seconds, expected_revision=expected_revision
         )
@@ -1358,7 +1379,7 @@ class OrdinaryWorkClient:
         self, handoff: OrdinaryHandoff, receipt: str | None = None, *, expected_revision: int | None = None
     ) -> None:
         if handoff.claim.mode is HandoffMode.PULL:
-            self.application.check(self.approved, work_unit=handoff.attempt.work_unit_id, check_sources=False)
+            self._check_work(check_sources=False)
             if receipt is None:
                 raise IntakeRefused("explicit authenticated cooperative quiescence receipt required")
             self.worker.quiesce(handoff.claim, receipt, expected_revision=expected_revision)
@@ -1390,7 +1411,7 @@ class OrdinaryWorkClient:
         if plan is None:
             raise IntakeRefused("artifact input resolution requires the tracker-free profile")
         self._check_artifact_handoff(handoff)
-        self.application.check(self.approved, check_sources=False)
+        self._check_work(check_sources=False)
         self.worker.check_current(handoff.claim)
         source = dict(plan.sources).get(name)
         if source is not None and any(
@@ -1401,7 +1422,7 @@ class OrdinaryWorkClient:
             ]
         else:
             value = cast(ArtifactWorkspace, self.workspace).read_artifact_input(handoff.attempt, name)
-            self.application.check(self.approved, work_unit=handoff.attempt.work_unit_id)
+            self._check_work(handoff.attempt.work_unit_id)
         self.worker.check_current(handoff.claim)
         return value
 
@@ -1491,7 +1512,7 @@ class OrdinaryWorkClient:
             if status not in {None, "changes_requested"}:
                 raise IntakeRefused("retained rejection has an unsupported review status")
             return "rejected"  # Historical read only; no fresh evidence or authority.
-        app.check(self.approved, work_unit=attempt.work_unit_id)
+        self._check_work(attempt.work_unit_id)
         if expected_revision is not None and app.store.load(attempt.program_id).revision != expected_revision:
             raise IntakeRefused("caller expected revision is stale")
         if cooperative_receipt is not None:
@@ -1570,7 +1591,7 @@ class OrdinaryWorkClient:
             if isinstance(collection, ExternalCollection):
                 cast(ArtifactWorkspace, self.workspace).recheck_collection(attempt, collection)
                 self.control.candidate_subject(claim)
-                app.check(self.approved, work_unit=attempt.work_unit_id)
+                self._check_work(attempt.work_unit_id)
                 return
             app.check(self.approved)
             self.control.candidate_subject(claim)
