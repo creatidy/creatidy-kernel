@@ -607,6 +607,46 @@ not live-server version/permission attestation or final #60 matrix acceptance. N
 work/review/CI mutations not exposed by these roles remain unavailable; legacy conditional Git/AGit
 effects continue only through their existing authorization path.
 
+## Tracker-Free Artifact Programs
+
+[#141's approved scope](https://forgejo.creatidy.com/Creatidy/creatidy-kernel/issues/141#issuecomment-24088)
+extends the same Ordinary SDK to explicitly owner-selected non-code work. Use
+`OrdinaryProgram.propose_artifacts` with an `ArtifactPlan`: finite named stages, exact source
+subjects, predecessor inputs, named outputs and the per-stage owner gate. Bind the configured
+artifact workspace, trusted check producers, optional cold reviewer, and the original finite
+owner policy before approval. No tracker, Git, PR or CI is needed for this profile. It supports
+cooperative pull only; managed push, repository synchronization and artifact publication or
+production are not part of this profile. The engineering profile still requires its original checks.
+
+The local adapter reads externally finalized, single-link, non-writable regular objects at
+`sha256/<digest>` under a configured authorized root. It verifies size, SHA-256, access and object
+identity, refuses symlinks, aliases and replacement, and returns the same verified bytes to the
+trusted consumer. The bound is 32 named objects and 64 MiB total per candidate. The manifest
+checks every named member; it does not treat an opaque archive as a verified member list. The
+descriptor-only owned workspace and Kernel store retain small manifests, receipts and provenance,
+not copies of the payloads. This is not a storage service: an external custodian controls production,
+finalization, permissions, retention, and identity continuity. A local digest and read check do not
+prove future availability or physical immutability against a privileged custodian. Use an owner-controlled
+local mount and disjoint workspace; this is not hostile-worker, mount or credential isolation.
+
+Read required source data and predecessor bytes via `OrdinaryWorkClient.read_artifact_input`, not by
+dereferencing a mutable alias. Required source currentness is checked through the configured Knowledge
+role, including `LocalDocumentKnowledge`. A candidate must submit exact descriptor metadata and an
+authenticated cooperative settlement receipt. Normal workspace attribution/reconciliation still applies.
+After trusted verification and any required independent review, a gated stage remains pending until
+`decide_artifact` receives an authenticated owner decision bound to the pending-record digest and the
+current Program revision. Exact command replay is historical. A rejection permits only separately
+budgeted remediation under the original scope, after settled resources are released. Changes to method,
+source or policy need fresh Program approval; changing the original work envelope is not a retry.
+Unavailable custody or context blocks further authority for the affected work, not the historical record.
+Unknown external review delivery is reconciled without re-sending on uncertainty. An expired lease is
+not settlement; hidden inference or owner attention is not reported as zero.
+
+SQLite schema 8 fences earlier readers before authority. Existing history, Git verification,
+proposal and acceptance encodings are unchanged. Upgrade publishes a verified backup before its
+schema transaction; a backup preserves local evidence, not externally custodied bytes. The shipped
+installed-package tests cover synthetic offline reception and do not claim live interoperability.
+
 ## Local Owner-Served State
 
 For a running trusted-local controller, construct `OwnerProjection` with its existing

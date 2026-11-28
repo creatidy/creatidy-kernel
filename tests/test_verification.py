@@ -275,6 +275,7 @@ def test_policy_artifacts_and_changed_head_invalidate_existing_evidence() -> Non
     old = verify(state, proposal, manifest)
     assert isinstance(old, AcceptedResult)
     checks = Checks()
+    assert isinstance(old.subject, EvidenceSubject)
     checks.subject_override = old.subject
     moved = verify_candidate(
         state,

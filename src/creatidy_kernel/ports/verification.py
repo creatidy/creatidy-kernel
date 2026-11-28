@@ -19,6 +19,9 @@ from creatidy_kernel.core.verification import (
     CheckProducer,
     Evidence,
     EvidenceSubject,
+    ExactChecks,
+    ExactSubject,
+    ExternalEvidenceSubject,
     Finding,
     ProductReviewReceipt,
     ProductReviewRequest,
@@ -133,7 +136,16 @@ class ProductReviewResult:
     evidence: Evidence | None
 
 
-def _subject_data(subject: EvidenceSubject) -> dict[str, str]:
+def _subject_data(subject: ExactSubject) -> dict[str, object]:
+    if isinstance(subject, ExternalEvidenceSubject):
+        return {
+            "version": subject.version,
+            "custody_manifest": subject.custody_manifest,
+            "attempt_digest": subject.attempt_digest,
+            "candidate_digest": subject.candidate_digest,
+            "policy_digest": subject.policy_digest,
+            "spec_digest": subject.spec_digest,
+        }
     return {
         "attempt_digest": subject.attempt_digest,
         "base_revision": subject.base_revision,
@@ -197,8 +209,26 @@ def _receipt_bytes(receipt: ProductReviewReceipt) -> bytes:
     ).encode()
 
 
-def _decode_subject(value: object) -> EvidenceSubject:
+def _decode_subject(value: object) -> ExactSubject:
     fields = cast(dict[str, object], value) if type(value) is dict else {}
+    if "version" in fields:
+        if set(fields) != {
+            "version",
+            "custody_manifest",
+            "attempt_digest",
+            "candidate_digest",
+            "policy_digest",
+            "spec_digest",
+        }:
+            raise ValueError("invalid external review subject")
+        return ExternalEvidenceSubject(
+            cast(str, fields["candidate_digest"]),
+            cast(str, fields["attempt_digest"]),
+            cast(str, fields["spec_digest"]),
+            cast(str, fields["policy_digest"]),
+            cast(str, fields["custody_manifest"]),
+            cast(int, fields["version"]),
+        )
     expected = {
         "attempt_digest",
         "base_revision",
@@ -462,8 +492,8 @@ class DurableProductReviewChecks:
     def __init__(
         self,
         store: ApplicationStore,
-        checks: CheckProducer,
-        request_for_subject: Callable[[EvidenceSubject], ProductReviewRequest],
+        checks: CheckProducer | ExactChecks[ExternalEvidenceSubject],
+        request_for_subject: Callable[[ExactSubject], ProductReviewRequest],
         dispatcher: ProductReviewDispatcher,
         *,
         clock: Callable[[], int],
@@ -479,9 +509,9 @@ class DurableProductReviewChecks:
         self.lease_seconds = lease_seconds
         self.last_result: ProductReviewResult | None = None
 
-    def check(self, name: str, subject: EvidenceSubject) -> Evidence | None:
+    def check(self, name: str, subject: ExactSubject) -> Evidence | None:
         if name != "independent_review":
-            return self.checks.check(name, subject)
+            return cast(ExactChecks[ExactSubject], self.checks).check(name, subject)
         request = self.request_for_subject(subject)
         if request.subject != subject:
             return None

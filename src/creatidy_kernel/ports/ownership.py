@@ -186,6 +186,10 @@ class WorkOwnership:
         """Check the live host composition, not durable producer identity."""
         return self._store is store
 
+    @property
+    def mode(self) -> HandoffMode:
+        return self._mode
+
     def _bound_caller(self, claim: WorkClaim) -> None:
         if (claim.mode, claim.profile, claim.resources) != (
             self._mode,

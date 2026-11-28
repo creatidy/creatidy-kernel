@@ -18,7 +18,7 @@ from typing import cast
 from creatidy_kernel.core.ownership import OwnershipConflict, ResourceScope
 
 
-def _directory(path: Path) -> int:
+def open_owned_directory(path: Path) -> int:
     if not path.is_absolute() or path != Path(os.path.normpath(path)):
         raise OwnershipConflict("workspace parent must be canonical and absolute")
     fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
@@ -40,7 +40,7 @@ class LocalOwnedWorkspace:
         if not name or name in {".", ".."} or "/" in name or "\\" in name or max_bytes <= 0:
             raise OwnershipConflict("invalid owned workspace configuration")
         self._parent, self._name, self._max_bytes = parent, name, max_bytes
-        parent_fd = _directory(parent)
+        parent_fd = open_owned_directory(parent)
         try:
             info = os.fstat(parent_fd)
             if info.st_uid != os.getuid() or info.st_mode & 0o077:
@@ -104,7 +104,7 @@ class LocalOwnedWorkspace:
     def bind_authority(self, authority: str) -> None:
         """One durable capacity owner, including across separate SQLite files/processes."""
         retired = self.retirement()
-        parent, root = (_directory(self._parent), None) if retired is not None else self._open()
+        parent, root = (open_owned_directory(self._parent), None) if retired is not None else self._open()
         try:
             name = f".{self._name}.authority-v1"
             raw = json.dumps({"authority": authority, "owner": self._record}, sort_keys=True).encode()
@@ -135,7 +135,7 @@ class LocalOwnedWorkspace:
 
     def retirement(self) -> tuple[str, bytes] | None:
         """Replay only an exact durable post-rmdir witness, never pathname absence."""
-        parent = _directory(self._parent)
+        parent = open_owned_directory(self._parent)
         try:
             info = os.fstat(parent)
             if self._record["parent"] != [info.st_dev, info.st_ino] or info.st_mode & 0o077:
@@ -164,7 +164,7 @@ class LocalOwnedWorkspace:
             os.close(parent)
 
     def _open(self) -> tuple[int, int]:
-        parent = _directory(self._parent)
+        parent = open_owned_directory(self._parent)
         try:
             info = os.fstat(parent)
             if self._record["parent"] != [info.st_dev, info.st_ino] or info.st_mode & 0o077:

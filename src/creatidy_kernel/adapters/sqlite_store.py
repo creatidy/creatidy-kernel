@@ -64,7 +64,7 @@ from creatidy_kernel.core.served import APPROVAL_REVISION_REFUSAL, command_prefi
 from creatidy_kernel.core.work_budget import COUNT_ONLY_WORK, BudgetRefused, WorkBudgetPolicy, WorkKind
 from creatidy_kernel.ports.program_store import OperationRecord, ProgramReadChanged
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 _APPLICATION_ID = 0x43544B31
 _DEFAULT_BUSY_TIMEOUT_MS = 5_000
 _LOCAL_FILESYSTEMS = {
@@ -3580,6 +3580,38 @@ class SQLiteProgramStore:
                 raise BudgetRefused("completion has no original reservation")
             self._record_work_completion(reservation, evidence)
 
+    def reject_owner_candidate(
+        self,
+        program_id: str,
+        revision: int,
+        attempt_id: str,
+        effect_key: str,
+        request: dict[str, object],
+        data: bytes,
+    ) -> None:
+        """Commit the owner's exact rejection and logical completion together."""
+        self._assert_writer_thread()
+        operation_id = f"runtime:{attempt_id}"
+        rejection_id = f"rejection:{attempt_id}"
+        self.check_work_authority(program_id)
+        with self._gate, self._transaction():
+            program = self._load_head(program_id)
+            reservation = self._work_record("reservation", operation_id)
+            if (
+                program.revision != revision
+                or reservation is None
+                or reservation["program"] != program_id
+                or program.attempt(attempt_id).status is not AttemptStatus.FINISHED
+                or any(item.source_attempt_id == attempt_id for item in program.satisfactions)
+            ):
+                raise OperationConflict("owner rejection requires the current exact unaccepted Attempt")
+            self.check_work_authority(program_id)
+            self._insert_intent(rejection_id, effect_key, request, allow_existing=False)
+            reference = self._finalize_artifact(rejection_id, "rejected-result", data)
+            if request.get("manifest") != reference:
+                raise OperationConflict("owner rejection evidence differs")
+            self._record_work_completion(reservation, reference)
+
     def _resource_settled(self, reservation: dict[str, object]) -> bool:
         subject = self._settlement_subject(reservation)
         record = self._work_record("ownership-settlement", self._settlement_identity(subject, "trusted-profile"))
@@ -4132,7 +4164,7 @@ class SQLiteProgramStore:
             if (
                 manifest["format"] != "creatidy-kernel-sqlite-backup"
                 or type(manifest["schema_version"]) is not int
-                or manifest["schema_version"] not in (1, 2, 3, 4, 5, 6, 7)
+                or manifest["schema_version"] not in (1, 2, 3, 4, 5, 6, 7, 8)
             ):
                 raise ValueError("unsupported backup manifest")
             with (directory / "kernel.sqlite3").open("rb") as stream:
@@ -4497,6 +4529,8 @@ class SQLiteProgramStore:
             self._backup_before_schema_four(target_schema=6)
         if original_version in (1, 2, 3, 4, 5, 6):
             self._backup_before_schema_four(target_schema=7)
+        if original_version in (1, 2, 3, 4, 5, 6, 7):
+            self._backup_before_schema_four(target_schema=8)
         with self._transaction():
             version = cast(int, self._connection.execute("PRAGMA user_version").fetchone()[0])
             if version > SCHEMA_VERSION:
@@ -4522,6 +4556,9 @@ class SQLiteProgramStore:
             if version == 6:
                 self._migrate_6_to_7()
                 version = 7
+            if version == 7:
+                self._migrate_7_to_8()
+                version = 8
             if version != SCHEMA_VERSION:
                 raise UnsupportedSQLiteConfiguration(f"no migration path from schema version {version}")
             self._connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
@@ -4529,6 +4566,9 @@ class SQLiteProgramStore:
 
     def _migrate_6_to_7(self) -> None:
         """Fence older readers from qualified proposal authority."""
+
+    def _migrate_7_to_8(self) -> None:
+        """Fence older readers from external artifact and owner-acceptance authority."""
 
     def _backup_before_schema_four(self, *, target_schema: int = 4) -> None:
         # A content-qualified name reuses the same complete backup after an

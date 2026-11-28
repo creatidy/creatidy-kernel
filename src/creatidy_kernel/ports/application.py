@@ -35,11 +35,16 @@ from creatidy_kernel.core.verification import (
     CandidateResult,
     CheckProducer,
     Evidence,
-    EvidenceSubject,
+    ExactChecks,
+    ExactSubject,
+    ExternalEvidenceSubject,
+    Finding,
     ProductReviewRequest,
     ProductReviewVerdict,
+    RejectedResult,
     VerificationPolicy,
     admit_accepted,
+    exact_subject,
     verify_candidate,
 )
 from creatidy_kernel.core.work_budget import BudgetRefused, WorkKind
@@ -81,7 +86,7 @@ def remediation_context(store: ApplicationStore, source_attempt_id: str) -> tupl
     if type(request_value) is not dict:
         raise ValueError("invalid persisted candidate rejection request")
     request = cast(dict[str, object], request_value)
-    if set(request) != {"manifest", "product_review_status", "reason", "review_operation_id"}:
+    if set(request) - {"owner_decision"} != {"manifest", "product_review_status", "reason", "review_operation_id"}:
         raise ValueError("invalid persisted candidate rejection request")
     result_value: object = json.loads(store.artifact(operation_id, "rejected-result"))
     if type(result_value) is not dict:
@@ -176,6 +181,38 @@ class Collection:
     checks: CheckProducer
 
 
+@dataclass(frozen=True)
+class ExternalCollection:
+    manifest: ArtifactManifest
+    custody_manifest: str
+    outputs: tuple[tuple[str, str], ...]
+    checks: ExactChecks[ExternalEvidenceSubject]
+
+
+@dataclass(frozen=True)
+class OwnerCandidateDecision:
+    key: str
+    expected_revision: int
+    pending: str
+    accept: bool
+    reason: str
+
+    def effect_key(self, owner: str) -> str:
+        return "artifact-owner-decision:" + hashlib.sha256(manifest_bytes([owner, self.key])).hexdigest()
+
+
+class OwnerCandidateStore(ApplicationStore, Protocol):
+    def reject_owner_candidate(
+        self,
+        program_id: str,
+        revision: int,
+        attempt_id: str,
+        effect_key: str,
+        request: dict[str, object],
+        data: bytes,
+    ) -> None: ...
+
+
 class Collector(Protocol):
     def collect(self, request: ExecutionRequest, candidate: Candidate, *, now: int) -> Collection: ...
 
@@ -184,7 +221,7 @@ class BudgetedChecks:
     def __init__(
         self,
         store: ApplicationStore,
-        checks: CheckProducer,
+        checks: CheckProducer | ExactChecks[ExternalEvidenceSubject] | ExactChecks[ExactSubject],
         program_id: str,
         attempt_id: str,
         clock: Callable[[], int],
@@ -198,7 +235,7 @@ class BudgetedChecks:
         self.clock = clock
         self.delivery = delivery
 
-    def check(self, name: str, subject: EvidenceSubject) -> Evidence | None:
+    def check(self, name: str, subject: ExactSubject) -> Evidence | None:
         self.store.check_work_authority(self.program_id)
         if name == "independent_review":
             if not isinstance(self.checks, DurableProductReviewChecks):
@@ -248,9 +285,9 @@ class BudgetedChecks:
             self.delivery(key, 1)
         return self._run(name, subject, key)
 
-    def _run(self, name: str, subject: EvidenceSubject, key: str) -> Evidence | None:
+    def _run(self, name: str, subject: ExactSubject, key: str) -> Evidence | None:
         self.store.check_work_dispatch(key)
-        result = self.checks.check(name, subject)
+        result = cast(ExactChecks[ExactSubject], self.checks).check(name, subject)
         data = manifest_bytes(None if result is None else asdict(result))
         self.store.finalize_artifact(key, "result", data)
         self._record_result(key, data)
@@ -699,7 +736,7 @@ def receive_candidate(
     program: Program,
     attempt_id: str,
     candidate: Candidate,
-    collection: Collection,
+    collection: Collection | ExternalCollection,
     policy: VerificationPolicy,
     *,
     now: int,
@@ -711,6 +748,9 @@ def receive_candidate(
     current_subject: Callable[[], None] = lambda: None,
     review_delivery: Callable[[str, int], int] | None = None,
     admitted_checks: CheckProducer | None = None,
+    owner_required: bool = False,
+    owner_decision: OwnerCandidateDecision | None = None,
+    external_producers: frozenset[str] | None = None,
 ) -> str:
     """Shared candidate reception, irrespective of cooperative or managed handoff.
 
@@ -723,21 +763,38 @@ def receive_candidate(
     unit_id = program.attempt(attempt_id).spec.work_unit_id
     store.check_work_authority(program.program_id)
     unit = program.spec.work_unit(unit_id)
-    proposal = CandidateResult(
-        f"candidate:{attempt_id}", candidate, tuple((name, artifact_path) for name in sorted(unit.outputs))
+    external = isinstance(collection, ExternalCollection)
+    if (owner_required or owner_decision is not None) and not external:
+        raise ValueError("explicit candidate owner acceptance is supported only for external subjects")
+    if external != (external_producers is not None):
+        raise ValueError("external candidate requires owner-bound verification and review producers")
+    outputs = collection.outputs if external else tuple((name, artifact_path) for name in sorted(unit.outputs))
+    repository, base, head = (
+        (None, None, None) if external else (collection.repository, collection.base, collection.head)
     )
+    custody = collection.custody_manifest if external else None
+    proposal = CandidateResult(f"candidate:{attempt_id}", candidate, outputs)
+    pending = store.find_artifact(operation_id, "pending-owner-candidate") if owner_required else None
+    if owner_decision is not None and (
+        not owner_required
+        or pending is None
+        or owner_decision.pending != hashlib.sha256(pending).hexdigest()
+        or owner_decision.expected_revision != program.revision
+    ):
+        raise ValueError("owner decision requires the exact pending candidate and current Program revision")
     checks = collection.checks if admitted_checks is None else admitted_checks
     review_request: ProductReviewRequest | None = None
     review_checks: DurableProductReviewChecks | None = None
     if product_reviewer is not None and policy.reviewer_required:
-        subject = EvidenceSubject(
-            proposal.digest,
+        subject = exact_subject(
+            proposal,
             program.attempt(attempt_id).spec.digest,
             program.spec.digest,
             policy.reference.digest,
-            collection.repository,
-            collection.base,
-            collection.head,
+            repository,
+            base,
+            head,
+            custody,
         )
         review_request = ProductReviewRequest(
             proposal,
@@ -760,12 +817,20 @@ def receive_candidate(
         proposal,
         collection.manifest,
         policy,
-        BudgetedChecks(store, checks, program.program_id, attempt_id, decision_clock)
+        BudgetedChecks(
+            store,
+            checks,
+            program.program_id,
+            attempt_id,
+            decision_clock,
+            delivery=review_delivery if external else None,
+        )
         if admitted_checks is None
         else checks,
-        repository=collection.repository,
-        base_revision=collection.base,
-        head_revision=collection.head,
+        repository=repository,
+        base_revision=base,
+        head_revision=head,
+        custody_manifest=custody,
         verifier_id="verifier",
         reference_id=f"accepted:{attempt_id}",
         now=now,
@@ -779,7 +844,19 @@ def receive_candidate(
     if deadline is not None and decision_clock() >= deadline:
         return "expired"
     store.check_work_authority(program.program_id)
+    if external_producers is not None and (
+        any(item.producer not in external_producers for item in result.evidence)
+        or (
+            review_checks is not None
+            and review_checks.last_result is not None
+            and review_checks.last_result.receipt is not None
+            and review_checks.last_result.receipt.reviewer_id not in external_producers
+        )
+    ):
+        raise ValueError("external candidate evidence producer differs from approved policy")
     if not isinstance(result, AcceptedResult):
+        if pending is not None:
+            raise ValueError("pending candidate no longer has current exact-subject verification")
         review_result = review_checks.last_result if review_checks is not None else None
         if review_result is not None and review_result.status is ProductReviewStatus.UNKNOWN:
             return "review_unknown"
@@ -822,24 +899,62 @@ def receive_candidate(
         result,
         collection.manifest,
         policy,
-        repository=collection.repository,
-        base_revision=collection.base,
-        head_revision=collection.head,
+        repository=repository,
+        base_revision=base,
+        head_revision=head,
+        custody_manifest=custody,
         now=accepted_at,
     )
+    acceptance: dict[str, object] = {"manifest": reference, "name": f"verification:{digest}", "operation": operation_id}
+    effect_key = f"acceptance:{attempt_id}"
+    if external:
+        acceptance.update({"version": 1, "custody_manifest": custody})
+    else:
+        acceptance.update({"head": cast(str, head), "base": cast(str, base)})
+    if owner_required:
+        pending_bytes = manifest_bytes(
+            {
+                "version": 1,
+                "program": program.program_id,
+                "work_unit": unit_id,
+                "attempt": attempt_id,
+                "subject": asdict(result.subject),
+                "verification": reference,
+            }
+        )
+        if pending is not None and pending != pending_bytes:
+            raise ValueError("pending candidate or verification changed")
+        if owner_decision is None:
+            store.finalize_artifact(operation_id, "pending-owner-candidate", pending_bytes)
+            return "awaiting_owner_acceptance"
+        decision = {"version": 1, "owner": program.spec.authority.owner_id, **asdict(owner_decision)}
+        effect_key = owner_decision.effect_key(program.spec.authority.owner_id)
+        if not owner_decision.accept:
+            finding = Finding(f"owner:{attempt_id}", "owner-rejection", result.subject, owner_decision.reason)
+            rejected = manifest_bytes(asdict(RejectedResult(proposal, result.subject, result.evidence, (finding,))))
+            cast(OwnerCandidateStore, store).reject_owner_candidate(
+                program.program_id,
+                program.revision,
+                attempt_id,
+                effect_key,
+                {
+                    "manifest": "sha256:" + hashlib.sha256(rejected).hexdigest(),
+                    "product_review_status": None,
+                    "reason": "owner rejected exact artifact revision",
+                    "review_operation_id": None,
+                    "owner_decision": decision,
+                },
+                rejected,
+            )
+            return "rejected"
+        acceptance["owner_decision"] = decision
     store.admit_with_intent(
         program.program_id,
         f"accept:{attempt_id}",
         SatisfyWorkUnit(program.revision, "verifier", result.satisfaction),
         f"acceptance:{attempt_id}",
-        f"acceptance:{attempt_id}",
-        {
-            "manifest": reference,
-            "name": f"verification:{digest}",
-            "operation": operation_id,
-            "head": collection.head,
-            "base": collection.base,
-        },
+        effect_key,
+        acceptance,
     )
     store.record_work_completion(operation_id, reference)
     return "accepted"

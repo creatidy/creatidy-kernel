@@ -10,9 +10,9 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from enum import StrEnum
-from typing import Protocol, cast
+from typing import Protocol, TypeVar, cast
 
 from creatidy_kernel.core.domain import (
     AttemptStatus,
@@ -26,6 +26,7 @@ from creatidy_kernel.core.domain import (
     WorkUnitStatus,
 )
 from creatidy_kernel.core.execution import ArtifactManifest, Candidate
+from creatidy_kernel.core.external_artifacts import EXTERNAL_REFERENCE, SHA256
 
 
 def _required(value: str) -> None:
@@ -143,10 +144,35 @@ class EvidenceSubject:
 
 
 @dataclass(frozen=True, slots=True)
+class ExternalEvidenceSubject:
+    candidate_digest: str
+    attempt_digest: str
+    spec_digest: str
+    policy_digest: str
+    custody_manifest: str
+    version: int = 1
+
+    def __post_init__(self) -> None:
+        _required(self.policy_digest)
+        if (
+            type(self.version) is not int
+            or self.version != 1
+            or not all(
+                type(value) is str and SHA256.fullmatch(value)
+                for value in (self.candidate_digest, self.attempt_digest, self.spec_digest, self.custody_manifest)
+            )
+        ):
+            raise InvalidDomainValue("versioned exact external evidence subject required")
+
+
+ExactSubject = EvidenceSubject | ExternalEvidenceSubject
+
+
+@dataclass(frozen=True, slots=True)
 class Evidence:
     evidence_id: str
     check: str
-    subject: EvidenceSubject
+    subject: ExactSubject
     producer: str
     tool_version: str
     artifact_reference: str
@@ -159,7 +185,7 @@ class Evidence:
         for value in (self.evidence_id, self.check, self.producer, self.tool_version, self.artifact_reference):
             _required(value)
         if (
-            type(self.subject) is not EvidenceSubject
+            type(self.subject) not in (EvidenceSubject, ExternalEvidenceSubject)
             or type(self.observed_at) is not int
             or (type(self.fresh_until) is not int or self.fresh_until < self.observed_at)
             or type(self.passed) is not bool
@@ -181,7 +207,7 @@ class ProductReviewRequest:
     """Cold review input assembled from immutable candidate evidence, not conversation state."""
 
     candidate: CandidateResult
-    subject: EvidenceSubject
+    subject: ExactSubject
     author_attempt_id: str
     author_actor_id: str
     policy: PolicyReference
@@ -189,7 +215,7 @@ class ProductReviewRequest:
     def __post_init__(self) -> None:
         if (
             type(self.candidate) is not CandidateResult
-            or type(self.subject) is not EvidenceSubject
+            or type(self.subject) not in (EvidenceSubject, ExternalEvidenceSubject)
             or type(self.policy) is not PolicyReference
         ):
             raise InvalidDomainValue("review request requires trusted candidate, subject and policy")
@@ -213,15 +239,19 @@ class ProductReviewRequest:
         payload = {
             "candidate_digest": self.candidate.digest,
             "policy": self.policy.payload(),
-            "subject": {
-                "attempt_digest": self.subject.attempt_digest,
-                "base_revision": self.subject.base_revision,
-                "candidate_digest": self.subject.candidate_digest,
-                "head_revision": self.subject.head_revision,
-                "policy_digest": self.subject.policy_digest,
-                "repository": self.subject.repository,
-                "spec_digest": self.subject.spec_digest,
-            },
+            "subject": (
+                {
+                    "attempt_digest": self.subject.attempt_digest,
+                    "base_revision": self.subject.base_revision,
+                    "candidate_digest": self.subject.candidate_digest,
+                    "head_revision": self.subject.head_revision,
+                    "policy_digest": self.subject.policy_digest,
+                    "repository": self.subject.repository,
+                    "spec_digest": self.subject.spec_digest,
+                }
+                if isinstance(self.subject, EvidenceSubject)
+                else asdict(self.subject)
+            ),
         }
         encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
         return hashlib.sha256(encoded).hexdigest()
@@ -233,7 +263,7 @@ class ProductReviewReceipt:
 
     review_id: str
     request_digest: str
-    subject: EvidenceSubject
+    subject: ExactSubject
     reviewer_id: str
     reviewer_session: str
     verdict: ProductReviewVerdict
@@ -248,7 +278,7 @@ class ProductReviewReceipt:
         for value in (self.review_id, self.request_digest, self.reviewer_id, self.reviewer_session):
             _required(value)
         if (
-            type(self.subject) is not EvidenceSubject
+            type(self.subject) not in (EvidenceSubject, ExternalEvidenceSubject)
             or type(self.verdict) is not ProductReviewVerdict
             or type(self.findings) is not tuple
             or any(type(item) is not Finding or item.subject != self.subject for item in self.findings)
@@ -318,18 +348,25 @@ class CheckProducer(Protocol):
     def check(self, name: str, subject: EvidenceSubject) -> Evidence | None: ...
 
 
+_Subject = TypeVar("_Subject", bound=ExactSubject, contravariant=True)
+
+
+class ExactChecks(Protocol[_Subject]):
+    def check(self, name: str, subject: _Subject) -> Evidence | None: ...
+
+
 @dataclass(frozen=True, slots=True)
 class Finding:
     finding_id: str
     fingerprint: str
-    subject: EvidenceSubject
+    subject: ExactSubject
     reason: str
 
 
 @dataclass(frozen=True, slots=True)
 class AcceptedResult:
     candidate: CandidateResult
-    subject: EvidenceSubject
+    subject: ExactSubject
     evidence: tuple[Evidence, ...]
     policy: PolicyReference
     satisfaction: TrustedSatisfaction
@@ -338,7 +375,7 @@ class AcceptedResult:
 @dataclass(frozen=True, slots=True)
 class RejectedResult:
     candidate: CandidateResult
-    subject: EvidenceSubject
+    subject: ExactSubject
     evidence: tuple[Evidence, ...]
     findings: tuple[Finding, ...]
 
@@ -348,11 +385,12 @@ def verify_candidate(
     candidate: CandidateResult,
     collected: ArtifactManifest,
     policy: VerificationPolicy,
-    producer: CheckProducer,
+    producer: CheckProducer | ExactChecks[ExternalEvidenceSubject] | ExactChecks[ExactSubject],
     *,
-    repository: str,
-    base_revision: str,
-    head_revision: str,
+    repository: str | None = None,
+    base_revision: str | None = None,
+    head_revision: str | None = None,
+    custody_manifest: str | None = None,
     verifier_id: str,
     reference_id: str,
     now: int,
@@ -363,7 +401,7 @@ def verify_candidate(
         raise InvalidDomainValue("trusted Program, candidate and policy required")
     if type(collected) is not ArtifactManifest or type(now) is not int:
         raise InvalidDomainValue("trusted collection and observation time required")
-    for value in (repository, base_revision, head_revision, verifier_id, reference_id):
+    for value in (verifier_id, reference_id):
         _required(value)
     attempt = program.attempt(candidate.publication.attempt_id)
     spec = attempt.spec
@@ -394,14 +432,15 @@ def verify_candidate(
     by_path = {item.path: item for item in artifacts}
     if any(path not in by_path for _, path in candidate.outputs):
         raise InvalidDomainValue("candidate output is absent from collected artifacts")
-    subject = EvidenceSubject(
-        candidate.digest,
+    subject = exact_subject(
+        candidate,
         spec.digest,
         program.spec.digest,
         policy.reference.digest,
         repository,
         base_revision,
         head_revision,
+        custody_manifest,
     )
     required = (*policy.checks, *(("independent_review",) if policy.reviewer_required else ()))
     if len(set(required)) != len(required):
@@ -419,7 +458,7 @@ def verify_candidate(
             for previous in observations
         ):
             break
-        item = producer.check(name, subject)
+        item = cast(ExactChecks[ExactSubject], producer).check(name, subject)
         if type(item) is Evidence:
             if item.evidence_id in evidence_ids:
                 raise InvalidDomainValue("duplicate evidence IDs")
@@ -481,7 +520,8 @@ def verify_candidate(
             )
     if findings:
         return RejectedResult(candidate, subject, evidence, tuple(findings))
-    outputs = tuple(InputBinding(name, f"artifact:{by_path[path].digest}") for name, path in candidate.outputs)
+    prefix = EXTERNAL_REFERENCE if custody_manifest is not None else "artifact:"
+    outputs = tuple(InputBinding(name, prefix + by_path[path].digest) for name, path in candidate.outputs)
     fact = TrustedSatisfaction(
         reference_id,
         program.program_id,
@@ -496,15 +536,35 @@ def verify_candidate(
     return AcceptedResult(candidate, subject, evidence, policy.reference, fact)
 
 
+def exact_subject(
+    candidate: CandidateResult,
+    attempt: str,
+    spec: str,
+    policy: str,
+    repository: str | None,
+    base: str | None,
+    head: str | None,
+    custody_manifest: str | None,
+) -> ExactSubject:
+    if custody_manifest is not None:
+        if any(item is not None for item in (repository, base, head)):
+            raise InvalidDomainValue("artifact evidence cannot carry Git fields")
+        return ExternalEvidenceSubject(candidate.digest, attempt, spec, policy, custody_manifest)
+    if repository is None or base is None or head is None:
+        raise InvalidDomainValue("Git evidence requires repository, base and head")
+    return EvidenceSubject(candidate.digest, attempt, spec, policy, repository, base, head)
+
+
 def admit_accepted(
     program: Program,
     result: AcceptedResult,
     collected: ArtifactManifest,
     policy: VerificationPolicy,
     *,
-    repository: str,
-    base_revision: str,
-    head_revision: str,
+    repository: str | None = None,
+    base_revision: str | None = None,
+    head_revision: str | None = None,
+    custody_manifest: str | None = None,
     now: int,
 ) -> Program:
     """Recheck current subjects and all evidence before applying a trusted fact."""
@@ -517,7 +577,7 @@ def admit_accepted(
         raise StaleRevision("pinned acceptance policy changed")
 
     class RecordedChecks:
-        def check(self, name: str, subject: EvidenceSubject) -> Evidence | None:
+        def check(self, name: str, subject: ExactSubject) -> Evidence | None:
             del subject
             return next((item for item in result.evidence if item.check == name), None)
 
@@ -530,6 +590,7 @@ def admit_accepted(
         repository=repository,
         base_revision=base_revision,
         head_revision=head_revision,
+        custody_manifest=custody_manifest,
         verifier_id=result.satisfaction.issuer_id,
         reference_id=result.satisfaction.reference_id,
         now=now,

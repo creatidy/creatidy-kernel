@@ -108,7 +108,7 @@ class OrdinaryForgejoSync:
         self.store.check_operation_delivery(*self.active)
 
     def native_current(self) -> None:
-        if self.handoff is None:
+        if self.handoff is None or self.app.dependencies is None:
             raise IntakeRefused("no selected native publication subject")
         for draft, original in zip(self.approved.proposal.drafts, self.approved.proposal.dependencies, strict=True):
             repository = Reference("forgejo:" + draft.evidence.subject.repository)
