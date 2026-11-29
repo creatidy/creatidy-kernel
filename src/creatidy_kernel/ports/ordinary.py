@@ -1608,6 +1608,8 @@ class OrdinaryWorkClient:
             return "verification failed despite independent review approval"
         if status is None and reason == "exact artifact custody invalidated":
             return "exact artifact custody invalidated"
+        if status in {None, "approved"} and reason == "exact artifact claim elapsed before disposition":
+            return "exact artifact claim elapsed before disposition"
         if status == "absent" and reason == "original review delivery authoritatively absent; no automatic resend":
             return "original review delivery authoritatively absent; no automatic resend"
         return None
@@ -1615,6 +1617,8 @@ class OrdinaryWorkClient:
     def _recover_artifact_review(self, handoff: OrdinaryHandoff, program: Program) -> str | None:
         """Reconcile the original review before asking live producers for evidence again."""
         app, attempt = self.application, handoff.attempt
+        if getattr(self.workspace, "artifact_binding", None) != app.artifact_binding:
+            raise IntakeRefused("configured artifact custody differs from approved scope")
         retained = cast(ArtifactWorkspace, self.workspace).retained_candidate(attempt, handoff.claim)
         if retained is None:
             return None
@@ -1663,6 +1667,12 @@ class OrdinaryWorkClient:
         status = None if recovered is None else recovered.status
         if status is ProductReviewStatus.UNKNOWN:
             return "review_unknown"
+        try:
+            self._check_work(check_sources=False)
+        except ValueError:
+            if recovered is not None:
+                return "review_settled"  # Receipt only; no new Program disposition or authority.
+            raise
         if (
             status is not None
             and status
@@ -1694,15 +1704,34 @@ class OrdinaryWorkClient:
                 and cast(ArtifactWorkspace, self.workspace).retained_output_lost(attempt, handoff.claim)
             )
         )
+        claim_elapsed = False
+        if not custody_lost and status in {None, ProductReviewStatus.APPROVED} and prior is None:
+            try:
+                self.worker.check_current(handoff.claim)
+            except ValueError as error:
+                if str(error) == "work claim expired; resources remain quarantined":
+                    claim_elapsed = True
+                else:
+                    raise
         escalation = status in {
             ProductReviewStatus.OWNER_DECISION_NEEDED,
             ProductReviewStatus.COMMENT,
             ProductReviewStatus.INVALID,
         }
-        if custody_lost or escalation or status in {ProductReviewStatus.ABSENT, ProductReviewStatus.CHANGES_REQUESTED}:
+        if (
+            custody_lost
+            or claim_elapsed
+            or escalation
+            or status in {ProductReviewStatus.ABSENT, ProductReviewStatus.CHANGES_REQUESTED}
+        ):
             self._check_work(check_sources=False)
             if prior is None:
-                if custody_lost and operation is not None and operation.status == "intent" and not operation.attempts:
+                if (
+                    (custody_lost or claim_elapsed)
+                    and operation is not None
+                    and operation.status == "intent"
+                    and not operation.attempts
+                ):
                     app.store.record_work_settlement(
                         operation.operation_id, "exact-review-never-dispatched", expected_fence=0
                     )
@@ -1711,13 +1740,13 @@ class OrdinaryWorkClient:
                     attempt.attempt_id,
                     request.subject,
                     app.verification.checks,
-                    retire_undispatched=custody_lost,
+                    retire_undispatched=custody_lost or claim_elapsed,
                 )
                 submitted = app.store.artifact(handoff.claim.operation_id, "ownership-candidate")
                 self.control.check_rejected_candidate(handoff.claim, digest(submitted))
             if app.store.load(program.program_id).revision != program.revision:
                 raise IntakeRefused("Program changed during review recovery")
-            if custody_lost and program.attempt(attempt.attempt_id).status.value == "executing":
+            if (custody_lost or claim_elapsed) and program.attempt(attempt.attempt_id).status.value == "executing":
                 program = app.store.admit(
                     program.program_id,
                     f"ordinary-finish:{attempt.attempt_id}",
@@ -1726,7 +1755,7 @@ class OrdinaryWorkClient:
             receipt = None if recovered is None else recovered.receipt
             review_id = None if recovered is None else recovered.operation.operation_id
             changes = status is ProductReviewStatus.CHANGES_REQUESTED
-            if (changes or (custody_lost and status is not None)) and (
+            if (changes or ((custody_lost or claim_elapsed) and status is not None)) and (
                 receipt is None or receipt.reviewer_id not in app.policy.evidence_producers
             ):
                 raise IntakeRefused("recovered rejection lacks its approved review receipt")
@@ -1762,6 +1791,8 @@ class OrdinaryWorkClient:
                                 else "exact reviewed artifact custody lost"
                             )
                             if custody_lost
+                            else "exact artifact claim elapsed before disposition"
+                            if claim_elapsed
                             else "original exact review requests changes"
                             if changes
                             else "original exact review disposition"
@@ -1775,7 +1806,7 @@ class OrdinaryWorkClient:
             app.store.finalize_artifact(rejection, "rejected-result", data)
             if escalation and status is not None:
                 return status.value
-            return "rejected" if changes or custody_lost else "review_absent"
+            return "rejected" if changes or custody_lost or claim_elapsed else "review_absent"
         return None
 
     def _finish_retained_artifact_rejection(
@@ -1856,7 +1887,6 @@ class OrdinaryWorkClient:
         if plan is not None:
             if expected_revision is not None and historical.revision != expected_revision:
                 raise IntakeRefused("caller expected revision is stale")
-            self._check_work(check_sources=False)
             recovery = self._recover_artifact_review(handoff, historical)
             if recovery is not None:
                 return recovery

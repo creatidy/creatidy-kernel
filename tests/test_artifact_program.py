@@ -170,6 +170,7 @@ def _settle(client: OrdinaryWorkClient, handoff: OrdinaryHandoff, receipt: str) 
         "interrupted-owner-escalation",
         "lost-owner-escalation-reply",
         "lost-rejection-after-claim-expiry",
+        "lost-rejection-after-program-expiry",
         "before-review-dispatch",
         "order-only-predecessor",
         "interrupted-technical-rejection",
@@ -615,7 +616,7 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, mon
                     fault.setattr(store, "claim_owned_operation", interrupt_dispatch)
                     with pytest.raises(RuntimeError, match="pre-dispatch interruption"):
                         _settle(note, work, "lost-note-settled")
-                path.unlink()
+                now += 101
                 store.close()
                 with SQLiteProgramStore(db, boot_clock=boot_clock) as reopened:
                     restored = bind(reopened, "lost-note", create=False)
@@ -833,7 +834,7 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, mon
                 with pytest.raises(RuntimeError, match="pre-review interruption"):
                     _settle(report, report_work, "before-review-settled")
             store.close()
-            (custody_root / failed_output.locator).unlink()
+            now += 101
             with SQLiteProgramStore(db, boot_clock=boot_clock) as reopened:
                 restored = bind(reopened, "report-first", create=False)
                 assert restored.report(report_work) == "rejected"
@@ -841,7 +842,11 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, mon
                 assert all(op.attempts == 0 for op in reopened.operations("product-review:") if op.status == "intent")
             assert (review.calls, review.lookups) == (1, 0)
             return
-        if scenario in {"lost-owner-escalation-reply", "lost-rejection-after-claim-expiry"}:
+        if scenario in {
+            "lost-owner-escalation-reply",
+            "lost-rejection-after-claim-expiry",
+            "lost-rejection-after-program-expiry",
+        }:
             escalation = scenario == "lost-owner-escalation-reply"
             review.reject_first_report = not escalation
             review.escalate = escalation
@@ -854,8 +859,19 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, mon
             (custody_root / failed_output.locator).unlink()
             review.unknown = False
             now += 61 if escalation else 101
+            expired = scenario == "lost-rejection-after-program-expiry"
+            if expired:
+                now = deadline + 1
             with SQLiteProgramStore(db, boot_clock=boot_clock) as reopened:
                 restored = bind(reopened, "report-first", create=False)
+                if expired:
+                    assert restored.report(report_work) == "review_settled"
+                    assert reopened.find_operation(f"acceptance:{report_work.attempt.attempt_id}") is None
+                    restored.control.release(report_work.claim, evidence="receipt recovered without current authority")
+                    with pytest.raises(ValueError):
+                        restored.request("expired", work_unit="unrelated", lease_seconds=20)
+                    assert (review.calls, review.lookups) == (2, 1)
+                    return
                 status = "owner_decision_needed" if escalation else "rejected"
                 assert restored.report(report_work) == status
                 assert restored.report(report_work) == status
