@@ -261,7 +261,10 @@ class OrdinaryArtifactWorkspace:
         """Recover the exact descriptor subject for lookup, not proof of current custody."""
         raw = self._store.find_artifact(claim.operation_id, "external-custody-manifest")
         if raw is None:
-            return None
+            if self._store.find_artifact(claim.operation_id, "ownership-candidate") is None:
+                return None
+            outputs, submission = self._candidate_manifest(attempt, claim)
+            return self._candidate(attempt, {name: item.payload for name, item in outputs.items()}), submission
         value = object_from(raw)
         outputs, submission = self._candidate_manifest(attempt, claim)
         rows = object_from(encode(value.get("outputs")))
@@ -307,8 +310,8 @@ class OrdinaryArtifactWorkspace:
     def retained_output_lost(self, attempt: AttemptSpec, claim: WorkClaim) -> bool:
         if self.retained_candidate(attempt, claim) is None:
             return False
-        raw = self._store.artifact(claim.operation_id, "external-custody-manifest")
-        rows = object_from(encode(object_from(raw)["outputs"]))
+        raw = self._store.find_artifact(claim.operation_id, "external-custody-manifest")
+        rows = None if raw is None else object_from(encode(object_from(raw)["outputs"]))
         outputs, _ = self._candidate_manifest(attempt, claim)
         for name, item in outputs.items():
             try:
@@ -319,7 +322,7 @@ class OrdinaryArtifactWorkspace:
                 if isinstance(error.__cause__, FileNotFoundError):
                     return True
                 raise
-            if receipt.payload != rows[name]:
+            if rows is not None and receipt.payload != rows[name]:
                 return True
         return False
 

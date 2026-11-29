@@ -141,6 +141,7 @@ def _settle(client: OrdinaryWorkClient, handoff: OrdinaryHandoff, receipt: str) 
         "lost-approval-and-custody",
         "approved-integrity-mismatch",
         "unreviewed-custody-loss",
+        "unreviewed-first-collection-loss",
         "absent-review",
         "historical",
         "unapproved-checker",
@@ -152,6 +153,7 @@ def _settle(client: OrdinaryWorkClient, handoff: OrdinaryHandoff, receipt: str) 
 )
 def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, monkeypatch: pytest.MonkeyPatch) -> None:
     invalid_dataset = scenario == "invalid-domain-content"
+    unreviewed_loss = scenario.startswith("unreviewed-")
     root = sqlite_tmp_path
     source_root, custody_root, workspaces = (root / name for name in ("sources", "custody", "workspaces"))
     for directory in (source_root, custody_root, workspaces):
@@ -294,12 +296,12 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, mon
             None,
             OWNER,
             owner_policy,
-            VerificationPolicy(ref, ("artifact_integrity", "schema-v1"), scenario != "unreviewed-custody-loss"),
+            VerificationPolicy(ref, ("artifact_integrity", "schema-v1"), not unreviewed_loss),
             clock,
             execution_profile=PROFILE,
             artifact_binding=workspace.artifact_binding,
             knowledge=knowledge if source_producer is None else source_producer,
-            review_binding=None if scenario == "unreviewed-custody-loss" else REVIEW_BINDING,
+            review_binding=None if unreviewed_loss else REVIEW_BINDING,
         )
         worker = WorkOwnership(store, WORKER, owned, mode=HandoffMode.PULL, profile=COOPERATIVE_PROFILE)
         control = WorkOwnership(store, OWNER, owned, mode=HandoffMode.PULL, profile=COOPERATIVE_PROFILE)
@@ -471,12 +473,12 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, mon
         custody_available = True
         assert client.decide_artifact(OWNER, dataset_work, vote) == "accepted"
         assert client.decide_artifact(OWNER, dataset_work, vote) == "accepted"
-        assert review.calls == (0 if scenario == "unreviewed-custody-loss" else 1) and len(checks_seen) == 1
+        assert review.calls == (0 if unreviewed_loss else 1) and len(checks_seen) == 1
         with pytest.raises(IntakeRefused):
             client.decide_artifact(OWNER, dataset_work, replace(vote, accept=False))
         client.control.release(dataset_work.claim, evidence="accepted dataset workspace settled")
 
-        if scenario == "unreviewed-custody-loss":
+        if unreviewed_loss:
             note = bind(store, "lost-note")
             work = note.request("lost-note", work_unit="unrelated", lease_seconds=100)
             note.start(work)
@@ -491,9 +493,16 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, mon
                 recheck(attempt, collection)
 
             with monkeypatch.context() as fault:
-                fault.setattr(note.workspace, "recheck_collection", lose_output)
+                if scenario == "unreviewed-first-collection-loss":
+                    path.unlink()
+                else:
+                    fault.setattr(note.workspace, "recheck_collection", lose_output)
                 with pytest.raises(IntakeRefused, match="custody unavailable"):
                     _settle(note, work, "lost-note-settled")
+            if scenario == "unreviewed-first-collection-loss":
+                assert store.find_artifact(work.claim.operation_id, "ownership-candidate") is not None
+                assert store.find_artifact(work.claim.operation_id, "external-custody-manifest") is None
+                assert store.load("sensor").attempt(work.attempt.attempt_id).status.value == "executing"
             store.close()
             with SQLiteProgramStore(db, boot_clock=boot_clock) as reopened:
                 restored = bind(reopened, "lost-note", create=False)

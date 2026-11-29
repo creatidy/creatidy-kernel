@@ -1660,7 +1660,7 @@ class OrdinaryWorkClient:
         custody_lost = status in {None, ProductReviewStatus.APPROVED} and (
             (payload is not None and self._artifact_recovery_reason(payload) is not None)
             or (
-                program.attempt(attempt.attempt_id).status.value == "finished"
+                program.attempt(attempt.attempt_id).status.value in {"executing", "finished"}
                 and app.store.find_operation(f"acceptance:{attempt.attempt_id}") is None
                 and app.store.find_artifact(handoff.claim.operation_id, "pending-owner-candidate") is None
                 and cast(ArtifactWorkspace, self.workspace).retained_output_lost(attempt, handoff.claim)
@@ -1672,6 +1672,12 @@ class OrdinaryWorkClient:
                 self.control.candidate_subject(handoff.claim)
             if app.store.load(program.program_id).revision != program.revision:
                 raise IntakeRefused("Program changed during review recovery")
+            if custody_lost and program.attempt(attempt.attempt_id).status.value == "executing":
+                program = app.store.admit(
+                    program.program_id,
+                    f"ordinary-finish:{attempt.attempt_id}",
+                    FinishAttempt(program.revision, self.principal.actor_id, attempt.attempt_id),
+                )
             receipt = None if recovered is None else recovered.receipt
             review_id = None if recovered is None else recovered.operation.operation_id
             changes = status is ProductReviewStatus.CHANGES_REQUESTED
