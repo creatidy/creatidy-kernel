@@ -643,7 +643,10 @@ budgeted remediation under the original scope, after settled resources are relea
 source or policy need fresh Program approval; changing the original work envelope is not a retry.
 Unavailable custody or context blocks further authority for the affected work, not the historical record.
 An already-dispatched review can reconcile its original receipt independently of current artifact
-availability. Receipt recovery does not resend the review or accept an unavailable result. An authoritative
+availability. An exact recovered `REQUEST_CHANGES` records rejection and findings without reading the
+rejected payload; acceptance and successor inputs still require live custody. The artifact execution profile
+binds the approved producer set. Older profile references remain historical, not authority for new work.
+Receipt recovery does not resend the review or accept an unavailable result. An authoritative
 absence report closes the original review without approval, allowing owner release of already-settled resources
 and bounded, explicitly linked remediation; an unknown review still blocks both. An expired lease is
 not settlement; hidden inference or owner attention is not reported as zero.

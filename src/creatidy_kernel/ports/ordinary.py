@@ -288,7 +288,7 @@ class OrdinaryProgram:
     def _execution_reference(self) -> str:
         if self.artifact_binding is None:
             return "basic-harness-policy:" + digest(self.execution_profile)
-        return "artifact-pull-policy:v2:" + digest(
+        return "artifact-pull-policy:v3:" + digest(
             encode(
                 [
                     self.execution_profile.decode(),
@@ -297,6 +297,7 @@ class OrdinaryProgram:
                     self.verification.checks,
                     self.verification.reviewer_required,
                     None if self.review_binding is None else asdict(self.review_binding),
+                    sorted(self.policy.evidence_producers),
                 ]
             )
         )
@@ -1573,11 +1574,16 @@ class OrdinaryWorkClient:
         )
         if recovered.status is ProductReviewStatus.UNKNOWN:
             return "review_unknown"
-        if recovered.status is ProductReviewStatus.ABSENT:
+        if recovered.status in {ProductReviewStatus.ABSENT, ProductReviewStatus.CHANGES_REQUESTED}:
             self._check_work(check_sources=False)
             if app.store.load(program.program_id).revision != program.revision:
                 raise IntakeRefused("Program changed during review recovery")
-            data = manifest_bytes(asdict(RejectedResult(result, request.subject, (), ())))
+            receipt = recovered.receipt
+            changes = recovered.status is ProductReviewStatus.CHANGES_REQUESTED
+            if changes and (receipt is None or receipt.reviewer_id not in app.policy.evidence_producers):
+                raise IntakeRefused("recovered rejection lacks its approved review receipt")
+            findings = () if receipt is None else receipt.findings
+            data = manifest_bytes(asdict(RejectedResult(result, request.subject, (), findings)))
             reference = "sha256:" + digest(data)
             rejection = f"rejection:{attempt.attempt_id}"
             app.store.intent(
@@ -1586,13 +1592,17 @@ class OrdinaryWorkClient:
                 {
                     "manifest": reference,
                     "product_review_status": recovered.status.value,
-                    "reason": "original review delivery authoritatively absent; no automatic resend",
+                    "reason": (
+                        "original exact review requests changes"
+                        if changes
+                        else "original review delivery authoritatively absent; no automatic resend"
+                    ),
                     "review_operation_id": recovered.operation.operation_id,
                 },
             )
             app.store.record_work_completion(handoff.claim.operation_id, reference)
             app.store.finalize_artifact(rejection, "rejected-result", data)
-            return "review_absent"
+            return "rejected" if changes else "review_absent"
         return None
 
     def _report(

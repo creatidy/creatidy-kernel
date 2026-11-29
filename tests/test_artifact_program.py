@@ -65,13 +65,14 @@ class Review:
         self.calls = 0
         self.lookups = 0
         self.unknown = False
+        self.reject_first_report = True
         self.result: ProductReviewReceipt | None = None
 
     def dispatch(self, operation: OperationKey, request: ProductReviewRequest, *, fence: int) -> ProductReviewReceipt:
         assert fence > 0 and isinstance(request.subject, ExternalEvidenceSubject)
         self.calls += 1
         rejected = any(artifact.path == "report" for artifact in request.candidate.publication.artifacts.artifacts)
-        changes = rejected and self.calls == 2
+        changes = self.reject_first_report and rejected and self.calls == 2
         self.result = ProductReviewReceipt(
             operation.operation_id,
             request.input_digest,
@@ -139,6 +140,7 @@ def _settle(client: OrdinaryWorkClient, handoff: OrdinaryHandoff, receipt: str) 
         "absent-review",
         "historical",
         "unapproved-checker",
+        "changed-producers",
     ],
 )
 def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -269,7 +271,7 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, mon
 
     db = root / "state.db"
 
-    def setup(store: SQLiteProgramStore, name: str, *, create: bool = True):
+    def setup(store: SQLiteProgramStore, name: str, *, create: bool = True, owner_policy: OwnerPolicy = policy):
         owned = DescriptorWorkspace(workspaces, name, create=create)
         workspace = OrdinaryArtifactWorkspace(store, owned, custody, deadline, "schema-v1", verify)
         app = OrdinaryProgram(
@@ -277,7 +279,7 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, mon
             None,
             None,
             OWNER,
-            policy,
+            owner_policy,
             VerificationPolicy(ref, ("artifact_integrity", "schema-v1")),
             clock,
             execution_profile=PROFILE,
@@ -432,6 +434,40 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, mon
             client.decide_artifact(OWNER, dataset_work, replace(vote, accept=False))
         client.control.release(dataset_work.claim, evidence="accepted dataset workspace settled")
 
+        if scenario == "changed-producers":
+            review.reject_first_report = False
+            pending = bind(store, "pending-report")
+            pending_work = pending.request("pending-report", work_unit="report", lease_seconds=100)
+            pending.start(pending_work)
+            _submit(pending, pending_work, "report", _publish(custody_root, b"# Synthetic report\n\nSum: 42\n"))
+            assert _settle(pending, pending_work, "pending-report-settled") == "awaiting_owner_acceptance"
+            pending_vote = decision(store, pending, pending_work, "old-policy-vote", True)
+            original = store.load("sensor")
+            accepted_id = f"acceptance:{dataset_work.attempt.attempt_id}"
+            accepted = store.operation(accepted_id)
+            revised, workspace, worker, control = setup(
+                store,
+                "removed-producer",
+                owner_policy=replace(policy, evidence_producers=policy.evidence_producers - {"fixture-checker"}),
+            )
+            with pytest.raises(IntakeRefused):
+                revised.recover("fixture-go")
+            approval = revised.approve(client.approved.proposal, decision_id="new-producers", expires_at=deadline)
+            assert approval.program.spec.digest != original.spec.digest
+            with pytest.raises(IntakeRefused, match="approval or current Program differs"):
+                client.request("stale-policy", work_unit="report", lease_seconds=20)
+            with pytest.raises(IntakeRefused, match="approval or current Program differs"):
+                pending.decide_artifact(
+                    OWNER, pending_work, replace(pending_vote, expected_revision=approval.program.revision)
+                )
+            assert store.find_operation(f"acceptance:{pending_work.attempt.attempt_id}") is None
+            current = revised.client(approval, WORKER, workspace, worker, control, review)
+            with pytest.raises(IntakeRefused, match="no ready obligation"):
+                current.request("stale-predecessor", work_unit="report", lease_seconds=20)
+            assert store.load("sensor").satisfactions == original.satisfactions
+            assert store.operation(accepted_id) == accepted
+            return
+
         report = bind(store, "report-first")
         before_request = store.history("sensor")
         before_revision = store.load("sensor").revision
@@ -530,14 +566,26 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, mon
             return
         if scenario == "lost-review-and-custody":
             (custody_root / failed_output.locator).unlink()
-            with pytest.raises(IntakeRefused, match="external object or custody unavailable"):
-                report.report(report_work)
+            checks_before = tuple(checks_seen)
+            assert report.report(report_work) == "rejected"
             assert store.operation(review_id).status == "accepted"
             assert store.find_artifact(review_id, "review-receipt") is not None
             assert store.operation(review_id).attempts == 1 and (review.calls, review.lookups) == (2, 1)
             assert store.find_operation(f"acceptance:{report_work.attempt.attempt_id}") is None
             assert len(store.load("sensor").satisfactions) == 1
             report.control.release(report_work.claim, evidence="recovered original review; candidate unavailable")
+            store.close()
+            with SQLiteProgramStore(db, boot_clock=boot_clock) as reopened:
+                repair = bind(reopened, "report-after-loss")
+                retry = repair.request(
+                    "after-loss", work_unit="report", lease_seconds=20, remediation_of=report_work.attempt.attempt_id
+                )
+                repair.start(retry)
+                assert repair.read_artifact_input(retry, "dataset") == dataset_bytes
+                assert review.result is not None
+                assert review.result.findings[0].reason.encode() in repair.context(retry)
+                assert len(reopened.load("sensor").satisfactions) == 1
+            assert (review.calls, review.lookups) == (2, 1) and tuple(checks_seen) == checks_before
             return
         assert report.report(report_work) == "rejected" and review.calls == 2 and review.lookups == 1
         assert store.operation(review_id).attempts == 1
