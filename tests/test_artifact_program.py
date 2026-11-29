@@ -153,6 +153,7 @@ def _settle(client: OrdinaryWorkClient, handoff: OrdinaryHandoff, receipt: str) 
         "unreviewed-custody-loss",
         "unreviewed-first-collection-loss",
         "unreviewed-verification-loss",
+        "unreviewed-check-settlement-loss",
         "unreviewed-wrong-output",
         "expired-during-review",
         "absent-review",
@@ -162,6 +163,7 @@ def _settle(client: OrdinaryWorkClient, handoff: OrdinaryHandoff, receipt: str) 
         "changed-root",
         "interrupted-rejection",
         "interrupted-owner-escalation",
+        "lost-owner-escalation-reply",
         "order-only-predecessor",
         "interrupted-technical-rejection",
     ],
@@ -518,6 +520,35 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, mon
             path = custody_root / output.locator
             note_workspace = cast(OrdinaryArtifactWorkspace, note.workspace)
             recheck = note_workspace.recheck_collection
+            if scenario == "unreviewed-check-settlement-loss":
+                settle = store.record_work_settlement
+
+                def interrupt_check(operation_id: str, evidence: str, *, expected_fence: int) -> None:
+                    if operation_id.startswith("verification:"):
+                        assert store.find_artifact(operation_id, "result") is not None
+                        raise RuntimeError("synthetic check settlement interruption")
+                    settle(operation_id, evidence, expected_fence=expected_fence)
+
+                with monkeypatch.context() as fault:
+                    fault.setattr(store, "record_work_settlement", interrupt_check)
+                    with pytest.raises(RuntimeError, match="check settlement interruption"):
+                        _settle(note, work, "lost-note-settled")
+                path.unlink()
+                store.close()
+                with SQLiteProgramStore(db, boot_clock=boot_clock) as reopened:
+                    restored = bind(reopened, "lost-note", create=False)
+                    assert restored.report(work) == "rejected"
+                    restored.control.release(work.claim, evidence="retained check settled")
+                    checks = reopened.operations(f"verification:{work.attempt.attempt_id}:")
+                    assert len(checks) == 1 and checks[0].attempts == 1 and checks[0].status == "accepted"
+                    repair = bind(reopened, "replace-note")
+                    replacement = repair.request(
+                        "replace-note", work_unit="unrelated", lease_seconds=20, remediation_of=work.attempt.attempt_id
+                    )
+                    repair.start(replacement)
+                    assert b"exact artifact custody invalidated" in repair.context(replacement)
+                    assert not reopened.operations("product-review:")
+                return
             if wrong_output:
                 with pytest.raises(IntakeRefused, match="exact declared named outputs"):
                     _settle(note, work, "lost-note-settled")
@@ -673,6 +704,28 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, mon
         if technical:
             failed_output = _publish(custody_root, b"invalid report")
         _submit(report, report_work, "report", failed_output)
+        if scenario == "lost-owner-escalation-reply":
+            review.reject_first_report = False
+            review.escalate = True
+            review.unknown = True
+            assert _settle(report, report_work, "lost-escalation-settled") == "review_unknown"
+            assert store.find_operation(f"rejection:{report_work.attempt.attempt_id}") is None
+            store.close()
+            (custody_root / failed_output.locator).unlink()
+            review.unknown = False
+            now += 61  # Allow reconciliation of the original dispatch after its lease.
+            with SQLiteProgramStore(db, boot_clock=boot_clock) as reopened:
+                restored = bind(reopened, "report-first", create=False)
+                assert restored.report(report_work) == "owner_decision_needed"
+                assert restored.report(report_work) == "owner_decision_needed"
+                assert reopened.find_operation(f"acceptance:{report_work.attempt.attempt_id}") is None
+                restored.control.release(report_work.claim, evidence="recovered exact escalation")
+                with pytest.raises(IntakeRefused, match="does not authorize automatic remediation"):
+                    restored.request(
+                        "refused", work_unit="report", lease_seconds=20, remediation_of=report_work.attempt.attempt_id
+                    )
+            assert (review.calls, review.lookups) == (2, 1)
+            return
         if scenario == "expired-during-review":
             review.reject_first_report = False
             evidence_until = now + 1

@@ -312,7 +312,7 @@ class BudgetedChecks:
             if not isinstance(self.checks, DurableProductReviewChecks):
                 raise BudgetRefused("independent review requires the durable budgeted dispatcher")
             return self.checks.check(name, subject)
-        key = f"verification:{self.attempt_id}:{hashlib.sha256(manifest_bytes([name, asdict(subject)])).hexdigest()}"
+        key = self._key(self.attempt_id, name, subject)
         operation = self.store.budgeted_intent(
             self.program_id,
             self.attempt_id,
@@ -323,16 +323,16 @@ class BudgetedChecks:
         )
         cached = self.store.find_artifact(key, "result")
         if cached is not None:
-            self._record_result(key, cached)
             raw: object = json.loads(cached)
             if raw is None:
+                self._record_result(self.store, key, cached)
                 return None
             if type(raw) is not dict:
                 raise ValueError("invalid durable verification result")
             value = cast(dict[str, object], raw)
             if value.get("subject") != asdict(subject) or value.get("check") != name:
                 raise ValueError("verification result differs from original subject")
-            return Evidence(
+            evidence = Evidence(
                 cast(str, value["evidence_id"]),
                 name,
                 subject,
@@ -344,6 +344,8 @@ class BudgetedChecks:
                 cast(bool, value["passed"]),
                 cast(str | None, value["reviewer_session"]),
             )
+            self._record_result(self.store, key, cached)
+            return evidence
         if operation.attempts:
             self.store.retry_work(key)
             # Rechecking trusted deterministic observations is not replay of an
@@ -361,17 +363,49 @@ class BudgetedChecks:
         result = cast(ExactChecks[ExactSubject], self.checks).check(name, subject)
         data = manifest_bytes(None if result is None else asdict(result))
         self.store.finalize_artifact(key, "result", data)
-        self._record_result(key, data)
+        self._record_result(self.store, key, data)
         return result
 
-    def _record_result(self, key: str, data: bytes) -> None:
+    @staticmethod
+    def _key(attempt_id: str, name: str, subject: ExactSubject) -> str:
+        return f"verification:{attempt_id}:{hashlib.sha256(manifest_bytes([name, asdict(subject)])).hexdigest()}"
+
+    @classmethod
+    def settle_retained(
+        cls, store: ApplicationStore, attempt_id: str, subject: ExactSubject, checks: tuple[str, ...]
+    ) -> None:
+        for name in checks:
+            key = cls._key(attempt_id, name, subject)
+            cached = store.find_artifact(key, "result")
+            if cached is None:
+                continue
+            op = store.operation(key)
+            expected = {"subject": asdict(subject), "check": name}
+            payload = object_from(op.request_json.encode())
+            raw: object = json.loads(cached)
+            if (
+                not op.attempts
+                or op.effect_key != key
+                or payload.get("request") != expected
+                or (
+                    raw is not None
+                    and (
+                        not isinstance(raw, dict)
+                        or object_from(cached).get("subject") != expected["subject"]
+                        or object_from(cached).get("check") != name
+                    )
+                )
+            ):
+                raise ValueError("retained verification differs from the dispatched check")
+            cls._record_result(store, key, cached)
+
+    @staticmethod
+    def _record_result(store: ApplicationStore, key: str, data: bytes) -> None:
         reference = f"sha256:{hashlib.sha256(data).hexdigest()}"
-        operation = self.store.operation(key)
+        operation = store.operation(key)
         if operation.status == "dispatched":
-            self.store.observe(
-                key, operation.fence, f"verification-result:{reference}", "accepted", reference=reference
-            )
-        self.store.record_work_settlement(key, reference, expected_fence=operation.fence)
+            store.observe(key, operation.fence, f"verification-result:{reference}", "accepted", reference=reference)
+        store.record_work_settlement(key, reference, expected_fence=operation.fence)
 
 
 def advance_work_unit(

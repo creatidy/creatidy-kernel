@@ -54,6 +54,7 @@ from creatidy_kernel.core.verification import (
     exact_subject,
 )
 from creatidy_kernel.ports.application import (
+    BudgetedChecks,
     Collection,
     ExternalCollection,
     OwnerCandidateDecision,
@@ -1691,9 +1692,15 @@ class OrdinaryWorkClient:
                 and cast(ArtifactWorkspace, self.workspace).retained_output_lost(attempt, handoff.claim)
             )
         )
-        if custody_lost or status in {ProductReviewStatus.ABSENT, ProductReviewStatus.CHANGES_REQUESTED}:
+        escalation = status in {
+            ProductReviewStatus.OWNER_DECISION_NEEDED,
+            ProductReviewStatus.COMMENT,
+            ProductReviewStatus.INVALID,
+        }
+        if custody_lost or escalation or status in {ProductReviewStatus.ABSENT, ProductReviewStatus.CHANGES_REQUESTED}:
             self._check_work(check_sources=False)
-            if custody_lost and prior is None:
+            if prior is None:
+                BudgetedChecks.settle_retained(app.store, attempt.attempt_id, request.subject, app.verification.checks)
                 self.control.candidate_subject(handoff.claim)
             if app.store.load(program.program_id).revision != program.revision:
                 raise IntakeRefused("Program changed during review recovery")
@@ -1744,6 +1751,8 @@ class OrdinaryWorkClient:
                             if custody_lost
                             else "original exact review requests changes"
                             if changes
+                            else "original exact review disposition"
+                            if escalation
                             else "original review delivery authoritatively absent; no automatic resend"
                         ),
                         "review_operation_id": review_id,
@@ -1751,6 +1760,8 @@ class OrdinaryWorkClient:
                 )
             app.store.record_work_completion(handoff.claim.operation_id, reference)
             app.store.finalize_artifact(rejection, "rejected-result", data)
+            if escalation and status is not None:
+                return status.value
             return "rejected" if changes or custody_lost else "review_absent"
         return None
 
