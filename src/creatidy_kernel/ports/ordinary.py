@@ -121,6 +121,7 @@ class ArtifactWorkspace(OrdinaryWorkspace, Protocol):
     def artifact_binding(self) -> str: ...
     def read_artifact_input(self, attempt: AttemptSpec, name: str) -> bytes: ...
     def retained_candidate(self, attempt: AttemptSpec, claim: WorkClaim) -> tuple[Candidate, str] | None: ...
+    def retained_output_lost(self, attempt: AttemptSpec, claim: WorkClaim) -> bool: ...
     def recheck_collection(self, attempt: AttemptSpec, collection: ExternalCollection) -> None: ...
 
 
@@ -1263,13 +1264,41 @@ class OrdinaryWorkClient:
                 )
             if not ready:
                 raise IntakeRefused("no ready obligation in the approved Program")
+
+            def attempt_for(unit_id: str) -> AttemptSpec:
+                return AttemptSpec(
+                    attempt_id,
+                    program.program_id,
+                    unit_id,
+                    program.spec.revision,
+                    program.spec.digest,
+                    program.resolved_inputs(unit_id),
+                    workspace_reference=self.workspace.reference,
+                    context_reference=f"ordinary-proposal:{approved.proposal.digest}",
+                    allocation_reference=app.execution_reference,
+                    agent_definition_reference=app.execution_reference,
+                    remediation_of=remediation_of,
+                )
+
+            if artifact_profile and remediation_of is not None and work_unit is None:
+                ready = tuple(unit for unit in ready if unit.id == program.attempt(remediation_of).spec.work_unit_id)
+                if not ready:
+                    raise IntakeRefused("no ready obligation for exact remediation")
             unit_id = ready[0].id
-            if artifact_profile and len(ready) > 1:
+            if artifact_profile:
                 plan = cast(ArtifactPlan, approved.proposal.artifact_plan)
                 for unit in ready:
+                    self._check_work(check_sources=False)
+                    probe = attempt_for(unit.id)
                     try:
-                        app.artifact_source_cut(plan, unit.id, approved.expires_at)
+                        app.artifact_source_cut(
+                            plan,
+                            unit.id,
+                            approved.expires_at,
+                            after_reads=lambda probe=probe: self.workspace.restore(probe),
+                        )
                     except ValueError:
+                        self._check_work(check_sources=False)
                         if unit is ready[-1]:
                             raise
                     else:
@@ -1297,29 +1326,20 @@ class OrdinaryWorkClient:
                     raise IntakeRefused("remediation must address the selected current obligation")
                 record = app.store.operation(f"rejection:{remediation_of}")
                 disposition = object_from(record.request_json.encode())["request"]
-                if cast(dict[str, object], disposition).get("product_review_status") not in {
+                detail = cast(dict[str, object], disposition)
+                if detail.get("product_review_status") not in {
                     None,
                     "changes_requested",
                     "absent",
-                }:
+                } and not (
+                    artifact_profile
+                    and detail.get("product_review_status") == "approved"
+                    and detail.get("reason") == "exact reviewed artifact custody lost"
+                ):
                     raise IntakeRefused(
                         "review uncertainty, comment or owner decision does not authorize automatic remediation"
                     )
-            attempt = AttemptSpec(
-                attempt_id,
-                program.program_id,
-                unit_id,
-                program.spec.revision,
-                program.spec.digest,
-                program.resolved_inputs(unit_id),
-                workspace_reference=self.workspace.reference,
-                context_reference=f"ordinary-proposal:{approved.proposal.digest}",
-                allocation_reference=app.execution_reference,
-                agent_definition_reference=app.execution_reference,
-                remediation_of=remediation_of,
-            )
-            if artifact_profile:
-                self._check_artifact_inputs(attempt)
+            attempt = attempt_for(unit_id)
             saved_revision = app.store.find_artifact(f"ordinary-client:{attempt_id}", "revision")
             revision = program.revision if saved_revision is None else int(saved_revision)
         else:
@@ -1593,13 +1613,20 @@ class OrdinaryWorkClient:
         )
         if recovered.status is ProductReviewStatus.UNKNOWN:
             return "review_unknown"
-        if recovered.status in {ProductReviewStatus.ABSENT, ProductReviewStatus.CHANGES_REQUESTED}:
+        custody_lost = recovered.status is ProductReviewStatus.APPROVED and (
+            payload is not None
+            and payload.get("reason") == "exact reviewed artifact custody lost"
+            or cast(ArtifactWorkspace, self.workspace).retained_output_lost(attempt, handoff.claim)
+        )
+        if custody_lost or recovered.status in {ProductReviewStatus.ABSENT, ProductReviewStatus.CHANGES_REQUESTED}:
             self._check_work(check_sources=False)
             if app.store.load(program.program_id).revision != program.revision:
                 raise IntakeRefused("Program changed during review recovery")
             receipt = recovered.receipt
             changes = recovered.status is ProductReviewStatus.CHANGES_REQUESTED
-            if changes and (receipt is None or receipt.reviewer_id not in app.policy.evidence_producers):
+            if (changes or custody_lost) and (
+                receipt is None or receipt.reviewer_id not in app.policy.evidence_producers
+            ):
                 raise IntakeRefused("recovered rejection lacks its approved review receipt")
             findings = () if receipt is None else receipt.findings
             data = manifest_bytes(asdict(RejectedResult(result, request.subject, (), findings)))
@@ -1626,7 +1653,9 @@ class OrdinaryWorkClient:
                         "manifest": reference,
                         "product_review_status": recovered.status.value,
                         "reason": (
-                            "original exact review requests changes"
+                            "exact reviewed artifact custody lost"
+                            if custody_lost
+                            else "original exact review requests changes"
                             if changes
                             else "original review delivery authoritatively absent; no automatic resend"
                         ),
@@ -1635,7 +1664,7 @@ class OrdinaryWorkClient:
                 )
             app.store.record_work_completion(handoff.claim.operation_id, reference)
             app.store.finalize_artifact(rejection, "rejected-result", data)
-            return "rejected" if changes else "review_absent"
+            return "rejected" if changes or custody_lost else "review_absent"
         return None
 
     def _finish_retained_artifact_rejection(

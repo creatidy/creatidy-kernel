@@ -138,6 +138,7 @@ def _settle(client: OrdinaryWorkClient, handoff: OrdinaryHandoff, receipt: str) 
         "journey",
         "invalid-domain-content",
         "lost-review-and-custody",
+        "lost-approval-and-custody",
         "absent-review",
         "historical",
         "unapproved-checker",
@@ -499,6 +500,8 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, mon
             return
 
         report = bind(store, "report-first")
+        if scenario == "lost-approval-and-custody":
+            review.reject_first_report = False
         before_request = store.history("sensor")
         before_revision = store.load("sensor").revision
         settings_reads_until_withdrawal = 1
@@ -634,7 +637,7 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, mon
             assert (review.calls, review.lookups) == (2, 2)
             assert tuple(checks_seen) == checks_before
             return
-        if scenario == "lost-review-and-custody":
+        if scenario in {"lost-review-and-custody", "lost-approval-and-custody"}:
             (custody_root / failed_output.locator).unlink()
             checks_before = tuple(checks_seen)
             assert report.report(report_work) == "rejected"
@@ -653,7 +656,10 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, mon
                 repair.start(retry)
                 assert repair.read_artifact_input(retry, "dataset") == dataset_bytes
                 assert review.result is not None
-                assert review.result.findings[0].reason.encode() in repair.context(retry)
+                if scenario == "lost-review-and-custody":
+                    assert review.result.findings[0].reason.encode() in repair.context(retry)
+                else:
+                    assert review.result.verdict is ProductReviewVerdict.APPROVE
                 assert len(reopened.load("sensor").satisfactions) == 1
             assert (review.calls, review.lookups) == (2, 1) and tuple(checks_seen) == checks_before
             return
@@ -737,7 +743,10 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, mon
         final_report.control.release(final_work.claim, evidence="accepted report workspace settled")
         source.write_bytes(b"[0]")
         unrelated = bind(store, "note")
-        note = unrelated.request("note", work_unit="unrelated", lease_seconds=100)
+        withdrawn_locators.add(report_artifact.locator)
+        note = unrelated.request("note", lease_seconds=100)
+        assert note.attempt.work_unit_id == "unrelated"
+        withdrawn_locators.clear()
         unrelated.start(note)
         _submit(unrelated, note, "note", _publish(custody_root, b"Independent note"))
         assert _settle(unrelated, note, "note-settled") == "accepted"

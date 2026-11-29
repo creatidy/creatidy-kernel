@@ -301,6 +301,23 @@ class OrdinaryArtifactWorkspace:
             _ExternalChecks(self, self._custody, self._store, self._verify, receipts, key, attempt),
         )
 
+    def retained_output_lost(self, attempt: AttemptSpec, claim: WorkClaim) -> bool:
+        if self.retained_candidate(attempt, claim) is None:
+            return False
+        raw = self._store.artifact(claim.operation_id, "external-custody-manifest")
+        rows = object_from(encode(object_from(raw)["outputs"]))
+        outputs, _ = self._candidate_manifest(attempt, claim)
+        for name, item in outputs.items():
+            try:
+                receipt, _ = self._custody.read(item)
+            except IntakeRefused as error:
+                if isinstance(error.__cause__, FileNotFoundError):
+                    return True
+                raise
+            if receipt.payload != rows[name]:
+                return True
+        return False
+
     def recheck_collection(self, attempt: AttemptSpec, collection: ExternalCollection) -> None:
         self.restore(attempt)
         checks = collection.checks
