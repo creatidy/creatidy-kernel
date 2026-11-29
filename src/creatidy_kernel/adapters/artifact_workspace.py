@@ -237,26 +237,54 @@ class OrdinaryArtifactWorkspace:
             raise IntakeRefused("exact declared named outputs and bounded collection required")
         return outputs, digest(snapshot)
 
+    def _candidate(self, attempt: AttemptSpec, receipts: Mapping[str, object]) -> Candidate:
+        manifest = ArtifactManifest(
+            self.reference, tuple(Artifact(name, digest(encode(receipts[name]))) for name in sorted(receipts))
+        )
+        return Candidate(attempt.attempt_id, attempt.digest, manifest)
+
+    def retained_candidate(self, attempt: AttemptSpec, claim: WorkClaim) -> tuple[Candidate, str] | None:
+        """Recover the exact descriptor subject for lookup, not proof of current custody."""
+        raw = self._store.find_artifact(claim.operation_id, "external-custody-manifest")
+        if raw is None:
+            return None
+        value = object_from(raw)
+        outputs, submission = self._candidate_manifest(attempt, claim)
+        rows = object_from(encode(value.get("outputs")))
+        if (
+            value
+            != {
+                "version": 1,
+                "attempt": attempt.digest,
+                "producer": claim.claimant,
+                "submission": submission,
+                "outputs": rows,
+            }
+            or set(rows) != set(outputs)
+            or any(object_from(encode(rows[name])).get("descriptor") != item.payload for name, item in outputs.items())
+        ):
+            raise IntakeRefused("retained custody manifest differs from the exact Attempt submission")
+        return self._candidate(attempt, rows), digest(raw)
+
     def collect(self, attempt: AttemptSpec, claim: WorkClaim) -> tuple[Candidate, ExternalCollection]:
         outputs, submission = self._candidate_manifest(attempt, claim)
         receipts = {name: self._custody.read(item)[0] for name, item in outputs.items()}
+        rows = {name: item.payload for name, item in receipts.items()}
         raw = encode(
             {
                 "version": 1,
                 "attempt": attempt.digest,
                 "producer": claim.claimant,
                 "submission": submission,
-                "outputs": {name: item.payload for name, item in receipts.items()},
+                "outputs": rows,
             }
         )
         key = digest(raw)
         self._store.finalize_artifact(claim.operation_id, "external-custody-manifest", raw)
-        manifest = ArtifactManifest(
-            self.reference, tuple(Artifact(name, receipts[name].digest) for name in sorted(outputs))
-        )
+        candidate = self._candidate(attempt, rows)
         bound = tuple((name, name) for name in sorted(outputs))
-        return Candidate(attempt.attempt_id, attempt.digest, manifest), ExternalCollection(
-            manifest,
+        return candidate, ExternalCollection(
+            candidate.artifacts,
             key,
             bound,
             _ExternalChecks(self, self._custody, self._store, self._verify, receipts, key, attempt),

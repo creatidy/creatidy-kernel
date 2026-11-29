@@ -113,6 +113,7 @@ class ArtifactWorkspace(OrdinaryWorkspace, Protocol):
     @property
     def artifact_binding(self) -> str: ...
     def read_artifact_input(self, attempt: AttemptSpec, name: str) -> bytes: ...
+    def retained_candidate(self, attempt: AttemptSpec, claim: WorkClaim) -> tuple[Candidate, str] | None: ...
     def recheck_collection(self, attempt: AttemptSpec, collection: ExternalCollection) -> None: ...
 
 
@@ -493,13 +494,33 @@ class OrdinaryProgram:
         return proposal
 
     def _observe_source(self, subject: DriverSubject) -> DriverFact:
-        if self.knowledge is None or self.knowledge.binding != subject.binding or subject.revision is None:
+        knowledge = self.knowledge
+        if knowledge is None or knowledge.binding != subject.binding or subject.revision is None:
             raise IntakeRefused("exact configured knowledge source unavailable")
-        return self.knowledge.content(subject.key, subject.revision)
+        # This existing contract checks the pinned digest of the live path, not a version archive.
+        binding = subject.binding
+        if (binding.family, binding.implementation, binding.version, binding.api_version, subject.kind) != (
+            "knowledge",
+            "local-documents",
+            "1",
+            "file-snapshot-v1",
+            "document",
+        ):
+            raise IntakeRefused("knowledge binding does not establish current applicability for artifact Programs")
+        fact = knowledge.content(subject.key, subject.revision)
+        if knowledge.binding != binding or self.knowledge is not knowledge:
+            raise IntakeRefused("configured artifact knowledge source changed during observation")
+        return fact
 
     def _require_source(self, subject: DriverSubject, fact: DriverFact, now: int) -> None:
         fact.require_current(now)
-        if fact.subject != subject or not fact.complete or now >= fact.observed_at + self.policy.freshness_seconds:
+        if (
+            fact.subject != subject
+            or not fact.complete
+            or fact.qualification
+            != "authorized-local-file-snapshot;presence-and-rights-rechecked;not-a-document-version-service"
+            or now >= fact.observed_at + self.policy.freshness_seconds
+        ):
             raise IntakeRefused("required source revision, current rights or provenance unavailable")
 
     def artifact_source_cut(
@@ -1176,6 +1197,16 @@ class OrdinaryWorkClient:
         else:
             self.application.check_artifact_approval(self.approved, work_unit=work_unit, check_sources=check_sources)
 
+    def _check_artifact_inputs(self, attempt: AttemptSpec) -> None:
+        plan = cast(ArtifactPlan, self.approved.proposal.artifact_plan)
+        self._check_work(check_sources=False)
+        self.application.artifact_source_cut(
+            plan,
+            attempt.work_unit_id,
+            self.approved.expires_at,
+            after_reads=lambda: self.workspace.restore(attempt),
+        )
+
     def request(
         self,
         command_key: str,
@@ -1270,8 +1301,7 @@ class OrdinaryWorkClient:
                 remediation_of=remediation_of,
             )
             if artifact_profile:
-                self.workspace.restore(attempt)
-                self._check_work(unit_id)
+                self._check_artifact_inputs(attempt)
             saved_revision = app.store.find_artifact(f"ordinary-client:{attempt_id}", "revision")
             revision = program.revision if saved_revision is None else int(saved_revision)
         else:
@@ -1296,7 +1326,7 @@ class OrdinaryWorkClient:
         if prior is not None and prior.status.value == "prepared" and app.store.find_ordinary_preparation(claim):
             return OrdinaryHandoff(attempt, claim)  # Historical result only; no authority is renewed.
         if prior is None or prior.status.value == "prepared":
-            self._check_work(attempt.work_unit_id)
+            self._check_work(attempt.work_unit_id, check_sources=not artifact_profile)
             claim_revision = None if expected_revision is None else revision + 1
             self.worker.check_current(claim, expected_revision=claim_revision)
             subject = self.workspace.initialize(
@@ -1305,7 +1335,7 @@ class OrdinaryWorkClient:
             if self.control.observe(claim) != subject:
                 raise IntakeRefused("prepared workspace changed before owner admission")
             if artifact_profile:
-                self._check_work(attempt.work_unit_id)
+                self._check_artifact_inputs(attempt)
             app.store.accept_ordinary_preparation(claim, app.owner.actor_id, subject, expected_revision=claim_revision)
         return OrdinaryHandoff(attempt, claim)
 
@@ -1321,9 +1351,11 @@ class OrdinaryWorkClient:
             self._check_artifact_handoff(handoff)
             self.worker.check_current(handoff.claim, expected_revision=expected_revision)
         self.control.observe(handoff.claim)
-        self.workspace.restore(handoff.attempt)
         if self.approved.proposal.artifact_plan is not None:
-            self._check_work(handoff.attempt.work_unit_id)
+            self._check_artifact_inputs(handoff.attempt)
+            self.worker.check_current(handoff.claim, expected_revision=expected_revision)
+        else:
+            self.workspace.restore(handoff.attempt)
         if handoff.claim.mode is HandoffMode.MANAGED:
             self.worker.witness(handoff.claim, "start", expected_revision=expected_revision)
         program = app.store.load(handoff.attempt.program_id)
@@ -1431,8 +1463,18 @@ class OrdinaryWorkClient:
                 name
             ]
         else:
-            value = cast(ArtifactWorkspace, self.workspace).read_artifact_input(handoff.attempt, name)
-            self._check_work(handoff.attempt.work_unit_id)
+            data: bytes | None = None
+
+            def read_predecessor() -> None:
+                nonlocal data
+                data = cast(ArtifactWorkspace, self.workspace).read_artifact_input(handoff.attempt, name)
+
+            self.application.artifact_source_cut(
+                plan, handoff.attempt.work_unit_id, self.approved.expires_at, after_reads=read_predecessor
+            )
+            if data is None:
+                raise IntakeRefused("exact predecessor bytes unavailable")
+            value = data
         self.worker.check_current(handoff.claim)
         return value
 
@@ -1477,6 +1519,45 @@ class OrdinaryWorkClient:
             self._check_work(check_sources=False)
             return reject_pending_candidate(app.store, attempt, app.verification, decision)
         return self._report(handoff, expected_revision=decision.expected_revision, owner_decision=decision)
+
+    def _recover_artifact_review(self, handoff: OrdinaryHandoff, program: Program) -> bool:
+        """Reconcile the original review before asking live producers for evidence again."""
+        app, attempt = self.application, handoff.attempt
+        if not app.verification.reviewer_required:
+            return True
+        retained = cast(ArtifactWorkspace, self.workspace).retained_candidate(attempt, handoff.claim)
+        if retained is None:
+            return True
+        candidate, custody_manifest = retained
+        result = CandidateResult(
+            f"candidate:{attempt.attempt_id}",
+            candidate,
+            tuple((item.path, item.path) for item in candidate.artifacts.artifacts),
+        )
+        policy = app.verification.reference
+        request = ProductReviewRequest(
+            result,
+            exact_subject(
+                result, attempt.digest, attempt.spec_digest, policy.digest, None, None, None, custody_manifest
+            ),
+            attempt.attempt_id,
+            program.attempt(attempt.attempt_id).actor_id,
+            policy,
+        )
+        operation = app.store.find_operation(product_review_operation_id(request))
+        if operation is None or not operation.attempts:
+            return True
+        if self.reviewer is None or app.review_binding is None:
+            raise IntakeRefused("review recovery requires the original approved producer binding")
+        recovered = dispatch_product_review(
+            app.store,
+            request,
+            self.reviewer,
+            now=app.store.work_decision_time(attempt.program_id),
+            producer_binding=app.review_binding,
+            reconcile_only=True,
+        )
+        return recovered.status is not ProductReviewStatus.UNKNOWN
 
     def _report(
         self,
@@ -1525,6 +1606,11 @@ class OrdinaryWorkClient:
             if status not in {None, "changes_requested"}:
                 raise IntakeRefused("retained rejection has an unsupported review status")
             return "rejected"  # Historical read only; no fresh evidence or authority.
+        if plan is not None:
+            if expected_revision is not None and historical.revision != expected_revision:
+                raise IntakeRefused("caller expected revision is stale")
+            if not self._recover_artifact_review(handoff, historical):
+                return "review_unknown"
         self._check_work(attempt.work_unit_id)
         if expected_revision is not None and app.store.load(attempt.program_id).revision != expected_revision:
             raise IntakeRefused("caller expected revision is stale")
@@ -1551,13 +1637,16 @@ class OrdinaryWorkClient:
                 FinishAttempt(program.revision, self.principal.actor_id, attempt.attempt_id),
             )
 
-        if submitted is not None and app.verification.reviewer_required and self.reviewer is not None:
+        if (
+            isinstance(collection, Collection)
+            and submitted is not None
+            and app.verification.reviewer_required
+            and self.reviewer is not None
+        ):
             result = CandidateResult(
                 f"candidate:{attempt.attempt_id}",
                 candidate,
-                collection.outputs
-                if isinstance(collection, ExternalCollection)
-                else tuple(
+                tuple(
                     (name, "candidate.patch") for name in sorted(program.spec.work_unit(attempt.work_unit_id).outputs)
                 ),
             )
@@ -1566,10 +1655,10 @@ class OrdinaryWorkClient:
                 attempt.digest,
                 program.spec.digest,
                 app.verification.reference.digest,
-                None if isinstance(collection, ExternalCollection) else collection.repository,
-                None if isinstance(collection, ExternalCollection) else collection.base,
-                None if isinstance(collection, ExternalCollection) else collection.head,
-                collection.custody_manifest if isinstance(collection, ExternalCollection) else None,
+                collection.repository,
+                collection.base,
+                collection.head,
+                None,
             )
             request = ProductReviewRequest(
                 result,

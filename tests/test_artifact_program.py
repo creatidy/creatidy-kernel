@@ -14,7 +14,9 @@ from creatidy_kernel.adapters.artifact_workspace import (
     LocalArtifactCustody,
     OrdinaryArtifactWorkspace,
 )
+from creatidy_kernel.adapters.driver_http import DriverHTTP
 from creatidy_kernel.adapters.local_context import LocalDocumentKnowledge
+from creatidy_kernel.adapters.project_drivers import ConfluenceKnowledge
 from creatidy_kernel.adapters.sqlite_store import OperationConflict, SQLiteProgramStore
 from creatidy_kernel.core.authority import Principal
 from creatidy_kernel.core.deadlines import BootClockReading
@@ -124,8 +126,9 @@ def _settle(client: OrdinaryWorkClient, handoff: OrdinaryHandoff, receipt: str) 
     return client.report(handoff)
 
 
-@pytest.mark.parametrize("invalid_dataset", [False, True], ids=["journey", "invalid-domain-content"])
-def test_tracker_free_artifact_program(sqlite_tmp_path: Path, invalid_dataset: bool) -> None:
+@pytest.mark.parametrize("scenario", ["journey", "invalid-domain-content", "lost-review-and-custody", "historical"])
+def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    invalid_dataset = scenario == "invalid-domain-content"
     root = sqlite_tmp_path
     source_root, custody_root, workspaces = (root / name for name in ("sources", "custody", "workspaces"))
     for directory in (source_root, custody_root, workspaces):
@@ -281,6 +284,39 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path, invalid_dataset: b
 
     with SQLiteProgramStore(db, boot_clock=boot_clock) as store:
         app, workspace, worker, control = setup(store, "make-dataset")
+        if scenario == "historical":
+            binding = replace(selected.binding, implementation="confluence-cloud", api_version="2")
+            http = DriverHTTP(binding, "/wiki/api/v2/pages")
+
+            def page(method: str, path: str) -> tuple[int, object, dict[str, str]]:
+                assert method == "GET"
+                old = path.endswith("&version=1")
+                return (
+                    200,
+                    {
+                        "id": "42",
+                        "spaceId": binding.namespace,
+                        "status": "historical" if old else "current",
+                        "version": {"number": 1 if old else 2},
+                        "title": "Synthetic plan",
+                        "body": {"storage": {"representation": "storage", "value": "Original" if old else "New"}},
+                    },
+                    {},
+                )
+
+            monkeypatch.setattr(http, "request", page)
+            confluence = ConfluenceKnowledge(http, clock)
+            historical = confluence.content("42", "1")
+            historical.require_current(clock())  # Fresh retrieval and readable history do not prove applicability.
+            assert historical.complete and historical.subject.revision == "1"
+            assert object_from(historical.native)["status"] == "historical"
+            app.knowledge = confluence
+            pinned_plan = replace(plan, sources=tuple((name, historical.subject) for name, _ in plan.sources))
+            proposal = app.propose_artifacts("sensor", "Synthetic sensor summary", pinned_plan)
+            with pytest.raises(IntakeRefused, match="current applicability"):
+                app.approve(proposal, decision_id="fixture-go", expires_at=deadline)
+            assert store.find_operation("ordinary-program:approval:fixture-go") is None
+            return
         proposal = app.propose_artifacts("sensor", "Synthetic sensor summary", plan)
         approved = app.approve(proposal, decision_id="fixture-go", expires_at=deadline)
         app.activate(approved)
@@ -365,10 +401,42 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path, invalid_dataset: b
         client.control.release(dataset_work.claim, evidence="accepted dataset workspace settled")
 
         report = bind(store, "report-first")
+        before_request = store.history("sensor")
+        before_revision = store.load("sensor").revision
+        settings_reads_until_withdrawal = 1
+        with pytest.raises(IntakeRefused, match="custody"):
+            report.request("report", work_unit="report", lease_seconds=100)
+        assert settings_reads_until_withdrawal == 0 and store.history("sensor") == before_request
+        settings_reads_until_withdrawal = 2
+        custody_available = True
+        with pytest.raises(IntakeRefused, match="custody"):
+            report.request("report", work_unit="report", lease_seconds=100)
+        assert settings_reads_until_withdrawal == 0
+        # A durable claim alone cannot start work without admitted preparation.
+        interrupted = store.load("sensor").attempts[-1].spec
+        claim = report.worker.claim("report", before_revision, interrupted, lease_seconds=100)
+        unprepared = OrdinaryHandoff(interrupted, claim)
+        assert not store.find_ordinary_preparation(claim)
+        with pytest.raises(IntakeRefused, match="exact artifact Program Attempt"):
+            report.start(unprepared)
+        settings_reads_until_withdrawal = None
+        custody_available = True
         report_work = report.request("report", work_unit="report", lease_seconds=100)
+        settings_reads_until_withdrawal = 1
+        with pytest.raises(IntakeRefused, match="custody"):
+            report.start(report_work)
+        assert store.load("sensor").attempt(report_work.attempt.attempt_id).status.value == "prepared"
+        settings_reads_until_withdrawal = None
+        custody_available = True
         report.start(report_work)
+        settings_reads_until_withdrawal = 1
+        with pytest.raises(IntakeRefused, match="custody"):
+            report.read_artifact_input(report_work, "dataset")
+        settings_reads_until_withdrawal = None
+        custody_available = True
         assert report.read_artifact_input(report_work, "dataset") == dataset_bytes
-        _submit(report, report_work, "report", _publish(custody_root, b"# Synthetic report\n\nSum: 41\n"))
+        failed_output = _publish(custody_root, b"# Synthetic report\n\nSum: 41\n")
+        _submit(report, report_work, "report", failed_output)
         review.unknown = True
         assert _settle(report, report_work, "report-first-settled") == "review_unknown"
         assert report.report(report_work) == "review_unknown" and review.calls == 2
@@ -394,6 +462,17 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path, invalid_dataset: b
             report.report(report_work)
         assert replacement.calls == replacement.lookups == 0 and store.operation(review_id) == original_review
         report.reviewer = review
+        if scenario == "lost-review-and-custody":
+            (custody_root / failed_output.locator).unlink()
+            with pytest.raises(IntakeRefused, match="external object or custody unavailable"):
+                report.report(report_work)
+            assert store.operation(review_id).status == "accepted"
+            assert store.find_artifact(review_id, "review-receipt") is not None
+            assert store.operation(review_id).attempts == 1 and (review.calls, review.lookups) == (2, 1)
+            assert store.find_operation(f"acceptance:{report_work.attempt.attempt_id}") is None
+            assert len(store.load("sensor").satisfactions) == 1
+            report.control.release(report_work.claim, evidence="recovered original review; candidate unavailable")
+            return
         assert report.report(report_work) == "rejected" and review.calls == 2 and review.lookups == 1
         assert store.operation(review_id).attempts == 1
         report.control.release(report_work.claim, evidence="settled descriptor workspace retained")

@@ -630,8 +630,11 @@ prove future availability or physical immutability against a privileged custodia
 local mount and disjoint workspace; this is not hostile-worker, mount or credential isolation.
 
 Read required source data and predecessor bytes via `OrdinaryWorkClient.read_artifact_input`, not by
-dereferencing a mutable alias. Required source currentness is checked through the configured Knowledge
-role, including `LocalDocumentKnowledge`. A candidate must submit exact descriptor metadata and an
+dereferencing a mutable alias. This profile supports the existing `LocalDocumentKnowledge` v1 file
+snapshot contract: the pinned digest must match the currently authorized live path. Producers that
+can return a historical revision without proving it is still applicable are not supported here.
+Applicable Knowledge reads finish before final predecessor custody checks for preparation, start and
+byte delivery. This is not an atomic cut across producers. A candidate must submit exact descriptor metadata and an
 authenticated cooperative settlement receipt. Normal workspace attribution/reconciliation still applies.
 After trusted verification and any required independent review, a gated stage remains pending until
 `decide_artifact` receives an authenticated owner decision bound to the pending-record digest and the
@@ -639,7 +642,8 @@ current Program revision. Exact command replay is historical. A rejection permit
 budgeted remediation under the original scope, after settled resources are released. Changes to method,
 source or policy need fresh Program approval; changing the original work envelope is not a retry.
 Unavailable custody or context blocks further authority for the affected work, not the historical record.
-Unknown external review delivery is reconciled without re-sending on uncertainty. An expired lease is
+An already-dispatched review can reconcile its original receipt independently of current artifact
+availability. Receipt recovery does not resend the review or accept an unavailable result. An expired lease is
 not settlement; hidden inference or owner attention is not reported as zero.
 
 SQLite schema 8 fences earlier readers before authority. Existing history, Git verification,

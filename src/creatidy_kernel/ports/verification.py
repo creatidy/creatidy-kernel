@@ -386,6 +386,7 @@ def dispatch_product_review(
     lease_seconds: int = 60,
     delivery: Callable[[str, int], int] | None = None,
     producer_binding: ReviewProducerBinding | None = None,
+    reconcile_only: bool = False,
 ) -> ProductReviewResult:
     """Persist review intent and receipt; reconcile uncertain delivery before retry."""
     if producer_binding is not None and getattr(dispatcher, "binding", None) != producer_binding:
@@ -399,21 +400,27 @@ def dispatch_product_review(
         or request.subject.spec_digest != program.attempt(request.author_attempt_id).spec.spec_digest
     ):
         raise ValueError("product review differs from original exact Attempt/specification")
-    operation = store.budgeted_intent(
-        program_id,
-        request.author_attempt_id,
-        WorkKind.REVIEW,
-        operation_id,
-        operation_id,
-        {
-            "candidate": request.candidate.digest,
-            "input": request.input_digest,
-            "kind": "product-review",
-            "subject": _subject_data(request.subject),
-            **({} if producer_binding is None else {"producer_binding": asdict(producer_binding)}),
-        },
-    )
+    intent: dict[str, object] = {
+        "candidate": request.candidate.digest,
+        "input": request.input_digest,
+        "kind": "product-review",
+        "subject": _subject_data(request.subject),
+        **({} if producer_binding is None else {"producer_binding": asdict(producer_binding)}),
+    }
     stored_request = store.find_artifact(operation_id, "review-request")
+    if reconcile_only:
+        operation = store.operation(operation_id)
+        if (
+            not operation.attempts
+            or operation.effect_key != operation_id
+            or json.loads(operation.request_json)["request"] != intent
+            or stored_request != request_bytes
+        ):
+            raise ValueError("review recovery requires the immutable dispatched request and producer binding")
+    else:
+        store.budgeted_intent(
+            program_id, request.author_attempt_id, WorkKind.REVIEW, operation_id, operation_id, intent
+        )
     if stored_request is None:
         store.finalize_artifact(operation_id, "review-request", request_bytes)
     elif stored_request != request_bytes:
@@ -468,7 +475,7 @@ def dispatch_product_review(
             status, evidence = _review_outcome(request, receipt)
             store.record_work_settlement(operation_id, reference, expected_fence=operation.fence)
             return ProductReviewResult(status, operation, receipt, evidence)
-        store.reconcile(
+        operation = store.reconcile(
             operation_id,
             operation.fence,
             "absent",
@@ -477,6 +484,9 @@ def dispatch_product_review(
             matched_digest=operation.request_digest,
             authoritative_absence=True,
         )
+
+    if reconcile_only:
+        return ProductReviewResult(ProductReviewStatus.UNKNOWN, operation, None, None)
 
     fence = (
         store.claim(operation_id, now=now, lease_seconds=lease_seconds)
