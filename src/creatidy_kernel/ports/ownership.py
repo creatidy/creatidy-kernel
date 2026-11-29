@@ -326,10 +326,14 @@ class WorkOwnership:
         else:
             self._store.reconcile_claim_workspace(claim, owner, subject, evidence, expected_revision=expected_revision)
 
-    def submit(self, claim: WorkClaim, *, expected_revision: int | None = None) -> str:
+    def submit(
+        self, claim: WorkClaim, *, expected_revision: int | None = None, validate: Callable[[bytes], None] | None = None
+    ) -> str:
         self._caller(claim)
         self._store.check_work_claim(claim, settled=True)
         subject, snapshot = self._workspace.capture()
+        if validate is not None:
+            validate(snapshot)
         self._store.observe_claim_workspace(claim, subject, snapshot)
         if expected_revision is None:
             return self._store.submit_claim_candidate(claim, subject, snapshot)

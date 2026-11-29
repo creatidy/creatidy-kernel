@@ -67,6 +67,7 @@ class Review:
         self.lookups = 0
         self.unknown = False
         self.reject_first_report = True
+        self.before_reply: Callable[[], None] = lambda: None
         self.result: ProductReviewReceipt | None = None
 
     def dispatch(self, operation: OperationKey, request: ProductReviewRequest, *, fence: int) -> ProductReviewReceipt:
@@ -89,6 +90,7 @@ class Review:
         )
         if self.unknown:
             raise TimeoutError("synthetic lost reply")
+        self.before_reply()
         return self.result
 
     def reconcile(self, operation: OperationKey, request_digest: str) -> ReviewLookup:
@@ -142,6 +144,9 @@ def _settle(client: OrdinaryWorkClient, handoff: OrdinaryHandoff, receipt: str) 
         "approved-integrity-mismatch",
         "unreviewed-custody-loss",
         "unreviewed-first-collection-loss",
+        "unreviewed-verification-loss",
+        "unreviewed-wrong-output",
+        "expired-during-review",
         "absent-review",
         "historical",
         "unapproved-checker",
@@ -483,10 +488,52 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, mon
             work = note.request("lost-note", work_unit="unrelated", lease_seconds=100)
             note.start(work)
             output = _publish(custody_root, b"Independent note")
-            _submit(note, work, "note", output)
+            wrong_output = scenario == "unreviewed-wrong-output"
+            _submit(note, work, "wrong" if wrong_output else "note", output)
             path = custody_root / output.locator
             note_workspace = cast(OrdinaryArtifactWorkspace, note.workspace)
             recheck = note_workspace.recheck_collection
+            if wrong_output:
+                with pytest.raises(IntakeRefused, match="exact declared named outputs"):
+                    _settle(note, work, "lost-note-settled")
+                assert store.find_artifact(work.claim.operation_id, "ownership-candidate") is None
+                store.close()
+                with SQLiteProgramStore(db, boot_clock=boot_clock) as reopened:
+                    repaired = bind(reopened, "lost-note", create=False)
+                    _submit(repaired, work, "note", output)
+                    repaired.control.reconcile(
+                        work.claim, repaired.control.observe(work.claim), evidence="corrected exact descriptor"
+                    )
+                    assert repaired.report(work) == "accepted"
+                return
+            if scenario == "unreviewed-verification-loss":
+                read = custody.read
+
+                def lose_during_check(item: ExternalArtifact, *, retain: bool = False):
+                    if (
+                        item == output
+                        and store.find_artifact(work.claim.operation_id, "external-custody-manifest") is not None
+                        and path.exists()
+                    ):
+                        path.unlink()
+                    return read(item, retain=retain)
+
+                with monkeypatch.context() as fault:
+                    fault.setattr(custody, "read", lose_during_check)
+                    assert _settle(note, work, "lost-note-settled") == "rejected"
+                store.close()
+                with SQLiteProgramStore(db, boot_clock=boot_clock) as reopened:
+                    restored = bind(reopened, "lost-note", create=False)
+                    assert restored.report(work) == "rejected"
+                    restored.control.release(work.claim, evidence="local check failure settled")
+                    assert not reopened.operations("product-review:")
+                    repair = bind(reopened, "replace-note")
+                    replacement = repair.request(
+                        "replace-note", work_unit="unrelated", lease_seconds=20, remediation_of=work.attempt.attempt_id
+                    )
+                    repair.start(replacement)
+                    assert b"missing, stale, mismatched or failing" in repair.context(replacement)
+                return
 
             def lose_output(attempt: AttemptSpec, collection: ExternalCollection) -> None:
                 path.unlink()
@@ -601,6 +648,30 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, mon
         if technical:
             failed_output = _publish(custody_root, b"invalid report")
         _submit(report, report_work, "report", failed_output)
+        if scenario == "expired-during-review":
+            review.reject_first_report = False
+            evidence_until = now + 1
+
+            def advance_clock() -> None:
+                nonlocal now
+                now += 2
+
+            review.before_reply = advance_clock
+            assert _settle(report, report_work, "expired-evidence-settled") == "rejected"
+            store.close()
+            with SQLiteProgramStore(db, boot_clock=boot_clock) as reopened:
+                restored = bind(reopened, "report-first", create=False)
+                assert restored.report(report_work) == "rejected"
+                restored.control.release(report_work.claim, evidence="settled technical rejection")
+                repair = bind(reopened, "fresh-report")
+                retry = repair.request(
+                    "fresh-report", work_unit="report", lease_seconds=20, remediation_of=report_work.attempt.attempt_id
+                )
+                repair.start(retry)
+                assert b"verification failed despite independent review approval" in repair.context(retry)
+                assert len(reopened.load("sensor").satisfactions) == 1
+            assert review.calls == 2
+            return
         if scenario == "interrupted-rejection" or technical:
             finalize = store.finalize_artifact
 

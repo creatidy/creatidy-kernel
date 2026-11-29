@@ -242,14 +242,22 @@ class OrdinaryArtifactWorkspace:
 
     def _candidate_manifest(self, attempt: AttemptSpec, claim: WorkClaim) -> tuple[dict[str, ExternalArtifact], str]:
         snapshot = self._store.artifact(claim.operation_id, "ownership-candidate")
+        if claim.attempt != attempt:
+            raise IntakeRefused("external submission differs from authenticated producing Attempt")
+        return self._submission_outputs(attempt, snapshot), digest(snapshot)
+
+    def validate_submission(self, attempt: AttemptSpec, snapshot: bytes) -> None:
+        self._submission_outputs(attempt, snapshot)
+
+    def _submission_outputs(self, attempt: AttemptSpec, snapshot: bytes) -> dict[str, ExternalArtifact]:
         submission = self._owned.submission(snapshot)
-        if claim.attempt != attempt or submission is None or submission[0] != attempt.digest:
+        if submission is None or submission[0] != attempt.digest:
             raise IntakeRefused("external submission differs from authenticated producing Attempt")
         outputs = submission[1]
         unit = self._store.load(attempt.program_id).spec.work_unit(attempt.work_unit_id)
         if frozenset(outputs) != unit.outputs or sum(item.size for item in outputs.values()) > MAX_OBJECT_BYTES:
             raise IntakeRefused("exact declared named outputs and bounded collection required")
-        return outputs, digest(snapshot)
+        return outputs
 
     def _candidate(self, attempt: AttemptSpec, receipts: Mapping[str, object]) -> Candidate:
         manifest = ArtifactManifest(
@@ -353,7 +361,7 @@ class _ExternalChecks:
         for name, expected in self.receipts.items():
             receipt, data = self.custody.read(expected.descriptor, retain=retain)
             if receipt != expected:
-                raise IntakeRefused("candidate external artifact was replaced")
+                raise _ArtifactIntegrityMismatch("candidate external artifact was replaced")
             result[name] = data
         return result
 
@@ -363,8 +371,13 @@ class _ExternalChecks:
             self.attempt.digest,
         ):
             return None
+        try:
+            data = self.read(retain=name != "artifact_integrity")
+        except IntakeRefused as error:
+            if isinstance(error, _ArtifactIntegrityMismatch) or isinstance(error.__cause__, FileNotFoundError):
+                return None  # Definitive local check failure, not an unknown effect.
+            raise
         if name == "artifact_integrity":
-            self.read(retain=False)
             now = self.store.work_decision_time(self.attempt.program_id)
             return Evidence(
                 f"custody:{self.subject}",
@@ -377,4 +390,4 @@ class _ExternalChecks:
                 self.workspace.authority_deadline,
                 True,
             )
-        return self.verify(name, subject, MappingProxyType(self.read(retain=True)))
+        return self.verify(name, subject, MappingProxyType(data))

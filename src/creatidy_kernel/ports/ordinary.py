@@ -122,6 +122,7 @@ class ArtifactWorkspace(OrdinaryWorkspace, Protocol):
     def read_artifact_input(self, attempt: AttemptSpec, name: str) -> bytes: ...
     def retained_candidate(self, attempt: AttemptSpec, claim: WorkClaim) -> tuple[Candidate, str] | None: ...
     def retained_output_lost(self, attempt: AttemptSpec, claim: WorkClaim) -> bool: ...
+    def validate_submission(self, attempt: AttemptSpec, snapshot: bytes) -> None: ...
     def recheck_collection(self, attempt: AttemptSpec, collection: ExternalCollection) -> None: ...
 
 
@@ -1341,7 +1342,7 @@ class OrdinaryWorkClient:
                 } and not (
                     artifact_profile
                     and detail.get("product_review_status") == "approved"
-                    and detail.get("reason") == "exact reviewed artifact custody lost"
+                    and self._artifact_recovery_reason(detail) is not None
                 ):
                     raise IntakeRefused(
                         "review uncertainty, comment or owner decision does not authorize automatic remediation"
@@ -1600,6 +1601,8 @@ class OrdinaryWorkClient:
         status, reason = detail.get("product_review_status"), detail.get("reason")
         if status == "approved" and reason == "exact reviewed artifact custody lost":
             return "exact reviewed artifact custody lost"
+        if status == "approved" and reason == "verification failed; bounded run paused":
+            return "verification failed despite independent review approval"
         if status is None and reason == "exact artifact custody invalidated":
             return "exact artifact custody invalidated"
         if status == "absent" and reason == "original review delivery authoritatively absent; no automatic resend":
@@ -1657,6 +1660,20 @@ class OrdinaryWorkClient:
         status = None if recovered is None else recovered.status
         if status is ProductReviewStatus.UNKNOWN:
             return "review_unknown"
+        if (
+            status is ProductReviewStatus.APPROVED
+            and payload is not None
+            and payload.get("reason") == "verification failed; bounded run paused"
+        ):
+            if (
+                prior is None
+                or prior.effect_key != rejection
+                or operation is None
+                or payload.get("review_operation_id") != operation.operation_id
+            ):
+                raise IntakeRefused("retained rejection differs from the original review")
+            self._finish_retained_artifact_rejection(handoff, program, request, payload.get("manifest"))
+            return "rejected"
         custody_lost = status in {None, ProductReviewStatus.APPROVED} and (
             (payload is not None and self._artifact_recovery_reason(payload) is not None)
             or (
@@ -1819,7 +1836,12 @@ class OrdinaryWorkClient:
         # worker report cannot silently attribute manual edits to its runtime.
         submitted = app.store.find_artifact(claim.operation_id, "ownership-candidate")
         if submitted is None:
-            self.worker.submit(claim, expected_revision=expected_revision)
+            validate: Callable[[bytes], None] | None = (
+                None
+                if plan is None
+                else lambda snapshot: cast(ArtifactWorkspace, self.workspace).validate_submission(attempt, snapshot)
+            )
+            self.worker.submit(claim, expected_revision=expected_revision, validate=validate)
         elif self.worker.observe(claim) != digest(submitted):
             raise IntakeRefused("workspace differs from the original submitted candidate")
         self.workspace.restore(attempt)
