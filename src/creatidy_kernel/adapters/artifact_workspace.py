@@ -4,6 +4,7 @@
 import base64
 import hashlib
 import os
+import re
 import stat
 from collections.abc import Callable, Mapping
 from pathlib import Path
@@ -36,10 +37,22 @@ class _ArtifactIntegrityMismatch(IntakeRefused):
 class LocalArtifactCustody:
     """A host-authorized root. No writes, alias lookup, retention or publication API."""
 
-    def __init__(self, root: Path, key: str, authorize: Callable[[ExternalArtifact], bool]) -> None:
+    def __init__(
+        self, root: Path, key: str, authorize: Callable[[ExternalArtifact], bool], *, digest_prefixes: tuple[str, ...]
+    ) -> None:
         if not TOKEN.fullmatch(key) or not root.is_absolute() or root == Path("/"):
             raise ValueError("explicit local artifact custody required")
         self.root, self.key, self._authorize = root, key, authorize
+        if (
+            type(digest_prefixes) is not tuple
+            or not digest_prefixes
+            or any(type(prefix) is not str or not re.fullmatch(r"[0-9a-f]{0,64}", prefix) for prefix in digest_prefixes)
+        ):
+            raise ValueError("explicit local custody digest scope required")
+        prefixes = sorted(set(digest_prefixes))
+        self._digest_prefixes = tuple(
+            prefix for i, prefix in enumerate(prefixes) if not any(prefix.startswith(p) for p in prefixes[:i])
+        )
         self._identity = self._root_identity()
 
     def _root_identity(self) -> tuple[int, int]:
@@ -52,7 +65,9 @@ class LocalArtifactCustody:
 
     @property
     def binding(self) -> str:
-        return digest(encode(["local-content-addressed-v1", self.key, str(self.root), self._identity]))
+        return digest(
+            encode(["local-content-addressed-v2", self.key, str(self.root), self._identity, self._digest_prefixes])
+        )
 
     def _open(self, artifact: ExternalArtifact) -> int:
         root = open_owned_directory(self.root)
@@ -76,7 +91,11 @@ class LocalArtifactCustody:
 
     def read(self, artifact: ExternalArtifact, *, retain: bool = False) -> tuple[CustodyReceipt, bytes]:
         """Verify the exact content-addressed read; optionally return these same bytes, not a path."""
-        if artifact.custody != self.key or self._authorize(artifact) is not True:
+        if (
+            artifact.custody != self.key
+            or not artifact.sha256.startswith(self._digest_prefixes)
+            or self._authorize(artifact) is not True
+        ):
             raise IntakeRefused("external artifact is outside authorized custody")
         try:
             fd = self._open(artifact)

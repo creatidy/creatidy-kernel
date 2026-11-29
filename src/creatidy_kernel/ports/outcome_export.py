@@ -162,7 +162,7 @@ def export_private_outcome(
             if (
                 stage is None
                 or profile is None
-                or not re.fullmatch(r"artifact-pull-policy:v[234]:[0-9a-f]{64}", profile)
+                or not re.fullmatch(r"artifact-pull-policy:v[2345]:[0-9a-f]{64}", profile)
                 or InputBinding("ordinary:artifact-profile", profile) not in spec.effective_inputs
                 or InputBinding(
                     f"ordinary:stage:{stage.unit}", "sha256:" + hashlib.sha256(encode(stage.payload)).hexdigest()

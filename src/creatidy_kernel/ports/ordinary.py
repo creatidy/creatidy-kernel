@@ -291,7 +291,7 @@ class OrdinaryProgram:
     def _execution_reference(self) -> str:
         if self.artifact_binding is None:
             return "basic-harness-policy:" + digest(self.execution_profile)
-        return "artifact-pull-policy:v4:" + digest(
+        return "artifact-pull-policy:v5:" + digest(
             encode(
                 [
                     self.execution_profile.decode(),
@@ -1212,6 +1212,8 @@ class OrdinaryWorkClient:
         if self.approved.proposal.artifact_plan is None:
             self.application.check(self.approved)
         else:
+            if getattr(self.workspace, "artifact_binding", None) != self.application.artifact_binding:
+                raise IntakeRefused("configured artifact custody differs from approved scope")
             self.application.check_artifact_approval(self.approved, work_unit=work_unit, check_sources=check_sources)
 
     def _check_artifact_inputs(self, attempt: AttemptSpec) -> None:
@@ -1843,6 +1845,7 @@ class OrdinaryWorkClient:
         if plan is not None:
             if expected_revision is not None and historical.revision != expected_revision:
                 raise IntakeRefused("caller expected revision is stale")
+            self._check_work(check_sources=False)
             recovery = self._recover_artifact_review(handoff, historical)
             if recovery is not None:
                 return recovery

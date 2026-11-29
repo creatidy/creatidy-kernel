@@ -68,10 +68,12 @@ class LocalDocumentKnowledge:
 
     @property
     def scope_reference(self) -> str:
-        """Identify the configured root without publishing its path in approval records."""
-        root = self._configuration[1]
+        """Bind the read envelope without publishing its root path."""
+        _, root, max_bytes, ttl, _ = self._configuration
         device, inode = self.root_identity
-        return hashlib.sha256(f"{device}:{inode}:".encode() + os.fsencode(root)).hexdigest()
+        return hashlib.sha256(
+            f"file-scope-v2:{device}:{inode}:{max_bytes}:{ttl}:".encode() + os.fsencode(root)
+        ).hexdigest()
 
     def snapshot(self, key: str) -> DriverFact:
         return self._read(key, None)

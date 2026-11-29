@@ -6,7 +6,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 import pytest
 
@@ -161,6 +161,10 @@ def _settle(client: OrdinaryWorkClient, handoff: OrdinaryHandoff, receipt: str) 
         "unapproved-checker",
         "changed-producers",
         "changed-root",
+        "changed-custody-scope",
+        "interrupted-owner-acceptance",
+        "interrupted-owner-rejection",
+        "interrupted-technical-completion",
         "interrupted-rejection",
         "interrupted-owner-escalation",
         "lost-owner-escalation-reply",
@@ -169,7 +173,7 @@ def _settle(client: OrdinaryWorkClient, handoff: OrdinaryHandoff, receipt: str) 
     ],
 )
 def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    invalid_dataset = scenario == "invalid-domain-content"
+    invalid_dataset = scenario in {"invalid-domain-content", "interrupted-technical-completion"}
     unreviewed_loss = scenario.startswith("unreviewed-")
     root = sqlite_tmp_path
     source_root, custody_root, workspaces = (root / name for name in ("sources", "custody", "workspaces"))
@@ -220,6 +224,7 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, mon
         custody_root,
         "fixture-custody",
         lambda item: can_read and custody_available and item.locator not in withdrawn_locators,
+        digest_prefixes=("0",) if scenario == "changed-custody-scope" else ("",),
     )
     plan = ArtifactPlan(
         (
@@ -248,7 +253,11 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, mon
         ),
     )
     ref = PolicyReference("fixture-external", "1", digest(b"fixture-policy-v1"))
-    work = WorkBudgetPolicy(tuple((kind, 16) for kind in WorkKind), 8, 4_000_000)
+    single_slot = scenario.startswith("interrupted-owner-") or scenario in {
+        "interrupted-technical-completion",
+        "lost-owner-escalation-reply",
+    }
+    work = WorkBudgetPolicy(tuple((kind, 16) for kind in WorkKind), 1 if single_slot else 8, 4_000_000)
     policy = OwnerPolicy(
         ref,
         BudgetPolicy(8, 4),
@@ -344,6 +353,16 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, mon
             review if app.verification.reviewer_required else None,
         )
 
+    def release_and_admit(store: SQLiteProgramStore, client: OrdinaryWorkClient, handoff: OrdinaryHandoff) -> None:
+        client.control.release(handoff.claim, evidence="original claim settled after reopen")
+        fresh = bind(store, "after-reopen")
+        assert (
+            fresh.request("after-reopen", work_unit="unrelated", lease_seconds=20).attempt.work_unit_id == "unrelated"
+        )
+
+    def interrupt_completion(operation: str, evidence: str) -> None:
+        raise RuntimeError(f"synthetic interruption before outer completion: {operation}, {evidence}")
+
     def decision(
         store: SQLiteProgramStore, client: OrdinaryWorkClient, handoff: OrdinaryHandoff, key: str, accept: bool
     ) -> OwnerCandidateDecision:
@@ -420,6 +439,19 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, mon
         _submit(client, dataset_work, "dataset", dataset)
         with pytest.raises(OwnershipConflict):
             client.report(dataset_work)
+        if scenario == "changed-custody-scope":
+            assert not dataset.sha256.startswith("0")
+            with pytest.raises(IntakeRefused, match="outside authorized custody"):
+                custody.read(dataset)
+            store.close()
+            custody = LocalArtifactCustody(custody_root, "fixture-custody", lambda _: True, digest_prefixes=("",))
+            with SQLiteProgramStore(db, boot_clock=boot_clock) as reopened:
+                changed, _, _, _ = setup(reopened, "make-dataset", create=False)
+                with pytest.raises(IntakeRefused):
+                    changed.recover("fixture-go")
+                assert review.calls == 0 and not checks_seen
+                assert not reopened.load("sensor").satisfactions
+            return
         if scenario == "unapproved-checker":
             with pytest.raises(ValueError, match="evidence producer"):
                 _settle(client, dataset_work, "unapproved-checker-settled")
@@ -429,6 +461,21 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, mon
             assert not store.operations("product-review:") and not store.load("sensor").satisfactions
             return
         if invalid_dataset:
+            if scenario == "interrupted-technical-completion":
+                with monkeypatch.context() as fault:
+                    fault.setattr(store, "record_work_completion", interrupt_completion)
+                    with pytest.raises(RuntimeError, match="synthetic interruption"):
+                        _settle(client, dataset_work, "invalid-dataset-settled")
+                key = f"rejection:{dataset_work.attempt.attempt_id}"
+                retained = store.artifact(key, "rejected-result")
+                store.close()
+                with SQLiteProgramStore(db, boot_clock=boot_clock) as reopened:
+                    restored = bind(reopened, "make-dataset", create=False)
+                    assert restored.report(dataset_work) == "rejected"
+                    assert reopened.artifact(key, "rejected-result") == retained
+                    release_and_admit(reopened, restored, dataset_work)
+                    assert review.calls == 0 and len(checks_seen) == 1
+                return
             assert _settle(client, dataset_work, "invalid-dataset-settled") == "rejected"
             attempt_id = dataset_work.attempt.attempt_id
             result = object_from(store.artifact(f"rejection:{attempt_id}", "rejected-result"))
@@ -454,6 +501,34 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, mon
 
     with SQLiteProgramStore(db, boot_clock=boot_clock) as store:
         client = bind(store, "make-dataset", create=False)
+        if scenario in {"interrupted-owner-acceptance", "interrupted-owner-rejection"}:
+            accepting = scenario == "interrupted-owner-acceptance"
+            vote = replace(vote, accept=accepting)
+            status = "accepted" if accepting else "rejected"
+            key = f"{'acceptance' if accepting else 'rejection'}:{dataset_work.attempt.attempt_id}"
+            with monkeypatch.context() as fault:
+                if accepting:
+                    fault.setattr(store, "record_work_completion", interrupt_completion)
+                else:
+                    reject = store.reject_owner_candidate
+
+                    def reject_then_interrupt(*args: Any, **kwargs: Any) -> None:
+                        reject(*args, **kwargs)
+                        raise RuntimeError("synthetic interruption after atomic rejection commit")
+
+                    fault.setattr(store, "reject_owner_candidate", reject_then_interrupt)
+                with pytest.raises(RuntimeError, match="synthetic interruption"):
+                    client.decide_artifact(OWNER, dataset_work, vote)
+            retained = store.operation(key)
+            store.close()
+            with SQLiteProgramStore(db, boot_clock=boot_clock) as reopened:
+                restored = bind(reopened, "make-dataset", create=False)
+                assert restored.report(dataset_work) == status
+                assert restored.decide_artifact(OWNER, dataset_work, vote) == status
+                assert reopened.operation(key) == retained
+                release_and_admit(reopened, restored, dataset_work)
+                assert review.calls == 1 and len(checks_seen) == 1
+            return
         if scenario == "changed-root":
             other_root = root / "other-source"
             other_root.mkdir()
@@ -709,6 +784,8 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, mon
             review.escalate = True
             review.unknown = True
             assert _settle(report, report_work, "lost-escalation-settled") == "review_unknown"
+            with pytest.raises(OwnershipConflict):
+                report.control.release(report_work.claim, evidence="unresolved review must hold original claim")
             assert store.find_operation(f"rejection:{report_work.attempt.attempt_id}") is None
             store.close()
             (custody_root / failed_output.locator).unlink()
@@ -719,11 +796,11 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, mon
                 assert restored.report(report_work) == "owner_decision_needed"
                 assert restored.report(report_work) == "owner_decision_needed"
                 assert reopened.find_operation(f"acceptance:{report_work.attempt.attempt_id}") is None
-                restored.control.release(report_work.claim, evidence="recovered exact escalation")
                 with pytest.raises(IntakeRefused, match="does not authorize automatic remediation"):
                     restored.request(
                         "refused", work_unit="report", lease_seconds=20, remediation_of=report_work.attempt.attempt_id
                     )
+                release_and_admit(reopened, restored, report_work)
             assert (review.calls, review.lookups) == (2, 1)
             return
         if scenario == "expired-during-review":
@@ -1100,6 +1177,6 @@ def test_local_custody_refuses_unqualified_object(tmp_path: Path, change: str) -
         path.chmod(0)
     elif change == "mutable":
         path.chmod(0o644)
-    custody = LocalArtifactCustody(tmp_path, "fixture-custody", lambda _: change != "scope")
+    custody = LocalArtifactCustody(tmp_path, "fixture-custody", lambda _: change != "scope", digest_prefixes=("",))
     with pytest.raises(IntakeRefused):
         custody.read(artifact, retain=True)

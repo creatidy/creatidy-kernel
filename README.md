@@ -629,6 +629,12 @@ finalization, permissions, retention, and identity continuity. A local digest an
 prove future availability or physical immutability against a privileged custodian. Use an owner-controlled
 local mount and disjoint workspace; this is not hostile-worker, mount or credential isolation.
 
+Local custody requires an explicit `digest_prefixes` tuple of lowercase SHA-256 prefixes; `("",)`
+explicitly scopes approval to the entire configured root. The adapter requires both a matching
+prefix and current host permission, then verifies the descriptor and bytes independently. Configure
+the tuple as the maximum approved scope, not as a replacement for the live access check. Changing
+that scope requires a new approval; earlier unscoped profiles are historical evidence only.
+
 Read required source data and predecessor bytes via `OrdinaryWorkClient.read_artifact_input`, not by
 dereferencing a mutable alias. This profile supports the existing `LocalDocumentKnowledge` v1 file
 snapshot contract: the pinned digest must match the currently authorized live path. Producers that
