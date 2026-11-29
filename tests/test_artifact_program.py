@@ -5,6 +5,7 @@ import json
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 from pathlib import Path
+from typing import cast
 
 import pytest
 
@@ -123,7 +124,8 @@ def _settle(client: OrdinaryWorkClient, handoff: OrdinaryHandoff, receipt: str) 
     return client.report(handoff)
 
 
-def test_tracker_free_artifact_program(sqlite_tmp_path: Path) -> None:
+@pytest.mark.parametrize("invalid_dataset", [False, True], ids=["journey", "invalid-domain-content"])
+def test_tracker_free_artifact_program(sqlite_tmp_path: Path, invalid_dataset: bool) -> None:
     root = sqlite_tmp_path
     source_root, custody_root, workspaces = (root / name for name in ("sources", "custody", "workspaces"))
     for directory in (source_root, custody_root, workspaces):
@@ -142,9 +144,12 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path) -> None:
         "sha256:" + digest(source.read_bytes()),
     )
     now = 100
-    deadline = now + 200
+    deadline = now + 300
     can_read = True
+    custody_available = True
     slow_second_source = False
+    settings_reads_until_withdrawal: int | None = None
+    evidence_until = deadline
 
     def clock() -> int:
         return now
@@ -154,13 +159,18 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path) -> None:
 
     class DelayedKnowledge(LocalDocumentKnowledge):
         def content(self, key: str, revision: str) -> DriverFact:
-            nonlocal now
-            if slow_second_source and key == settings.name:
-                now += self.ttl + 1
+            nonlocal now, custody_available, settings_reads_until_withdrawal
+            if key == settings.name:
+                if slow_second_source:
+                    now += self.ttl + 1
+                if settings_reads_until_withdrawal is not None:
+                    settings_reads_until_withdrawal -= 1
+                    if settings_reads_until_withdrawal == 0:
+                        custody_available = False
             return super().content(key, revision)
 
     knowledge = DelayedKnowledge(selected.binding, source_root, clock, lambda _subject, _now: can_read)
-    custody = LocalArtifactCustody(custody_root, "fixture-custody", lambda _: can_read)
+    custody = LocalArtifactCustody(custody_root, "fixture-custody", lambda _: can_read and custody_available)
     plan = ArtifactPlan(
         (
             ArtifactStage("dataset", "Aggregate pinned readings", (), ("readings", "settings"), ("dataset",), True),
@@ -200,6 +210,21 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path) -> None:
     review = Review(deadline, clock)
     checks_seen: list[ExternalEvidenceSubject] = []
 
+    def valid_output(name: str, data: bytes) -> bool:
+        if name == "dataset":
+            try:
+                obj = object_from(data)
+            except ValueError:
+                return False
+            return set(obj) == {"type", "sum"} and obj["type"] == "synthetic-dataset" and type(obj["sum"]) is int
+        if name == "report":
+            header = b"# Synthetic report\n\nSum: "
+            return data.startswith(header) and data.endswith(b"\n") and data[len(header) : -1].isdigit()
+        if name == "image":
+            tokens = data.split()
+            return tokens[:3] == [b"P1", b"2", b"2"] and len(tokens) == 7 and set(tokens[3:]) <= {b"0", b"1"}
+        return name == "note" and data.startswith(b"Independent ")
+
     def verify(name: str, subject: ExternalEvidenceSubject, outputs: Mapping[str, bytes]) -> Evidence:
         assert name == "schema-v1" and outputs
         checks_seen.append(subject)
@@ -211,8 +236,8 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path) -> None:
             "1",
             f"fixture:{subject.custody_manifest}",
             clock(),
-            deadline,
-            all(bool(item) for item in outputs.values()),
+            evidence_until,
+            all(valid_output(output, data) for output, data in outputs.items()),
         )
 
     db = root / "state.db"
@@ -279,11 +304,27 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path) -> None:
         pinned = client.read_artifact_input(dataset_work, "readings")
         assert isinstance(pinned, DriverFact) and pinned.subject == selected
         raw = bytes.fromhex(str(object_from(pinned.native)["content_hex"]))
-        dataset_bytes = encode({"sum": sum(json.loads(raw)), "type": "synthetic-dataset"})
+        dataset_bytes = encode({"sum": "42" if invalid_dataset else sum(json.loads(raw)), "type": "synthetic-dataset"})
         dataset = _publish(custody_root, dataset_bytes)
         _submit(client, dataset_work, "dataset", dataset)
         with pytest.raises(OwnershipConflict):
             client.report(dataset_work)
+        if invalid_dataset:
+            assert _settle(client, dataset_work, "invalid-dataset-settled") == "rejected"
+            attempt_id = dataset_work.attempt.attempt_id
+            result = object_from(store.artifact(f"rejection:{attempt_id}", "rejected-result"))
+            evidence = result["evidence"]
+            assert isinstance(evidence, list)
+            assert [(row["check"], row["passed"]) for row in cast(list[dict[str, object]], evidence)] == [
+                ("artifact_integrity", True),
+                ("schema-v1", False),
+            ]
+            assert store.find_artifact(f"runtime:{attempt_id}", "pending-owner-candidate") is None
+            assert store.find_operation(f"acceptance:{attempt_id}") is None
+            assert not store.load("sensor").satisfactions and review.calls == 0
+            with pytest.raises(IntakeRefused, match="no ready obligation"):
+                client.request("invalid-dataset-report", work_unit="report", lease_seconds=20)
+            return
         assert _settle(client, dataset_work, "fixture-dataset-settled") == "awaiting_owner_acceptance"
         assert not store.load("sensor").satisfactions
         for blocked in ("dataset", "report"):
@@ -305,6 +346,17 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path) -> None:
         with pytest.raises(ValueError):
             client.decide_artifact(OWNER, dataset_work, vote)
         can_read = True
+        # Owner admission reads sources once before collection and once at the final guard.
+        settings_reads_until_withdrawal = 2
+        with pytest.raises(IntakeRefused, match="custody"):
+            client.decide_artifact(OWNER, dataset_work, vote)
+        assert settings_reads_until_withdrawal == 0 and not custody_available
+        assert store.find_operation(f"acceptance:{dataset_work.attempt.attempt_id}") is None
+        assert not store.load("sensor").satisfactions
+        with pytest.raises(IntakeRefused, match="no ready obligation"):
+            client.request("custody-withdrawn-report", work_unit="report", lease_seconds=20)
+        settings_reads_until_withdrawal = None
+        custody_available = True
         assert client.decide_artifact(OWNER, dataset_work, vote) == "accepted"
         assert client.decide_artifact(OWNER, dataset_work, vote) == "accepted"
         assert review.calls == 1 and len(checks_seen) == 1
@@ -316,7 +368,7 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path) -> None:
         report_work = report.request("report", work_unit="report", lease_seconds=100)
         report.start(report_work)
         assert report.read_artifact_input(report_work, "dataset") == dataset_bytes
-        _submit(report, report_work, "report", _publish(custody_root, b"First synthetic report"))
+        _submit(report, report_work, "report", _publish(custody_root, b"# Synthetic report\n\nSum: 41\n"))
         review.unknown = True
         assert _settle(report, report_work, "report-first-settled") == "review_unknown"
         assert report.report(report_work) == "review_unknown" and review.calls == 2
@@ -352,13 +404,40 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path) -> None:
         repair.start(repaired)
         assert b"Use the approved report format" in repair.context(repaired)
         report_bytes = b"# Synthetic report\n\nSum: 42\n"
-        _submit(repair, repaired, "report", _publish(custody_root, b"# Inferior owner-gated revision"))
+        _submit(repair, repaired, "report", _publish(custody_root, b"# Synthetic report\n\nSum: 40\n"))
+        evidence_until = now + 1
         assert _settle(repair, repaired, "report-repair-settled") == "awaiting_owner_acceptance"
         with pytest.raises(OperationConflict):
             repair.decide_artifact(OWNER, repaired, decision(store, repair, repaired, vote.key, False))
         reject = decision(store, repair, repaired, "report-reject", False)
+        retained_pending = repair.pending_artifact(repaired)
+        pending_reference = str(object_from(retained_pending)["verification"])
+        verification_name = "verification:" + pending_reference.removeprefix("sha256:")
+        retained_verification = store.artifact(f"runtime:{repaired.attempt.attempt_id}", verification_name)
+
+    now += 2
+    evidence_until = deadline
+    with SQLiteProgramStore(db, boot_clock=boot_clock) as store:
+        repair = bind(store, "report-repair", create=False)
+        assert repair.pending_artifact(repaired) == retained_pending
+        with pytest.raises(ValueError, match="pending candidate no longer has current exact-subject verification"):
+            repair.decide_artifact(OWNER, repaired, replace(reject, key="stale-accept", accept=True))
+        assert store.find_operation(f"acceptance:{repaired.attempt.attempt_id}") is None
+        with pytest.raises(IntakeRefused, match="no ready obligation"):
+            repair.request("expired-pending-image", work_unit="image", lease_seconds=20)
+        calls = (review.calls, review.lookups, len(checks_seen))
+        now = repaired.claim.expires_at
+        assert now < deadline
+        with pytest.raises(IntakeRefused, match="authenticated owner"):
+            repair.decide_artifact(WORKER, repaired, reject)
+        with pytest.raises(ValueError, match="current Program revision"):
+            repair.decide_artifact(OWNER, repaired, replace(reject, expected_revision=reject.expected_revision - 1))
         assert repair.decide_artifact(OWNER, repaired, reject) == "rejected"
         assert repair.decide_artifact(OWNER, repaired, reject) == "rejected"
+        rejected = object_from(store.artifact(f"rejection:{repaired.attempt.attempt_id}", "rejected-result"))
+        assert rejected["evidence"] == object_from(retained_verification)["evidence"]
+        assert store.artifact(f"runtime:{repaired.attempt.attempt_id}", verification_name) == retained_verification
+        assert (review.calls, review.lookups, len(checks_seen)) == calls
         assert repair.report(repaired) == "rejected"
         assert len(store.load("sensor").satisfactions) == 1
         repair.control.release(repaired.claim, evidence="owner-rejected settled descriptor retained")
@@ -367,6 +446,7 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path) -> None:
             "report-final", work_unit="report", lease_seconds=100, remediation_of=repaired.attempt.attempt_id
         )
         final_report.start(final_work)
+        assert reject.reason.encode() in final_report.context(final_work)
         report_artifact = _publish(custody_root, report_bytes)
         _submit(final_report, final_work, "report", report_artifact)
         assert _settle(final_report, final_work, "report-final-settled") == "awaiting_owner_acceptance"

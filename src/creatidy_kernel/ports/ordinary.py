@@ -53,6 +53,7 @@ from creatidy_kernel.ports.application import (
     OwnerCandidateDecision,
     OwnerCandidateStore,
     receive_candidate,
+    reject_pending_candidate,
     remediation_context,
 )
 from creatidy_kernel.ports.drivers import Knowledge, SourceManagement, WorkManagement
@@ -501,7 +502,14 @@ class OrdinaryProgram:
         if fact.subject != subject or not fact.complete or now >= fact.observed_at + self.policy.freshness_seconds:
             raise IntakeRefused("required source revision, current rights or provenance unavailable")
 
-    def artifact_source_cut(self, plan: ArtifactPlan, work_unit: str | None, expires_at: int) -> dict[str, DriverFact]:
+    def artifact_source_cut(
+        self,
+        plan: ArtifactPlan,
+        work_unit: str | None,
+        expires_at: int,
+        *,
+        after_reads: Callable[[], None] | None = None,
+    ) -> dict[str, DriverFact]:
         applicable: set[str] | None = None
         if work_unit is not None:
             stages = {stage.unit: stage for stage in plan.stages}
@@ -520,6 +528,8 @@ class OrdinaryProgram:
             for name, source in plan.sources
             if applicable is None or name in applicable
         }
+        if after_reads is not None:
+            after_reads()
         now = self.clock()
         if now >= expires_at:
             raise IntakeRefused("original artifact Program approval expired")
@@ -1463,6 +1473,9 @@ class OrdinaryWorkClient:
                 if request.get("owner_decision") != {"version": 1, "owner": owner.actor_id, **asdict(decision)}:
                     raise IntakeRefused("historical artifact decision is immutable")
                 return result
+        if not decision.accept:
+            self._check_work(check_sources=False)
+            return reject_pending_candidate(app.store, attempt, app.verification, decision)
         return self._report(handoff, expected_revision=decision.expected_revision, owner_decision=decision)
 
     def _report(
@@ -1589,9 +1602,17 @@ class OrdinaryWorkClient:
 
         def current() -> None:
             if isinstance(collection, ExternalCollection):
-                cast(ArtifactWorkspace, self.workspace).recheck_collection(attempt, collection)
-                self.control.candidate_subject(claim)
-                self._check_work(attempt.work_unit_id)
+                self._check_work(check_sources=False)
+                artifact_plan = cast(ArtifactPlan, plan)
+                external = collection
+
+                def recheck_custody() -> None:
+                    self.control.candidate_subject(claim)
+                    cast(ArtifactWorkspace, self.workspace).recheck_collection(attempt, external)
+
+                app.artifact_source_cut(
+                    artifact_plan, attempt.work_unit_id, self.approved.expires_at, after_reads=recheck_custody
+                )
                 return
             app.check(self.approved)
             self.control.candidate_subject(claim)

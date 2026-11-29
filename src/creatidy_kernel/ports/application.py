@@ -29,6 +29,7 @@ from creatidy_kernel.core.execution import (
     RuntimeIdentity,
     WorkspaceHandle,
 )
+from creatidy_kernel.core.intake import object_from
 from creatidy_kernel.core.resources import ResourceRequest
 from creatidy_kernel.core.verification import (
     AcceptedResult,
@@ -38,10 +39,8 @@ from creatidy_kernel.core.verification import (
     ExactChecks,
     ExactSubject,
     ExternalEvidenceSubject,
-    Finding,
     ProductReviewRequest,
     ProductReviewVerdict,
-    RejectedResult,
     VerificationPolicy,
     admit_accepted,
     exact_subject,
@@ -212,6 +211,76 @@ class OwnerCandidateStore(ApplicationStore, Protocol):
         request: dict[str, object],
         data: bytes,
     ) -> None: ...
+
+
+def reject_pending_candidate(
+    store: OwnerCandidateStore, attempt: AttemptSpec, policy: VerificationPolicy, decision: OwnerCandidateDecision
+) -> str:
+    """Dispose of a settled pending candidate without granting fresh acceptance authority."""
+    program = store.load(attempt.program_id)
+    operation_id = f"runtime:{attempt.attempt_id}"
+    pending = store.artifact(operation_id, "pending-owner-candidate")
+    record = object_from(pending)
+    subject = record.get("subject")
+    reference = record.get("verification")
+    if (
+        decision.accept
+        or decision.expected_revision != program.revision
+        or decision.pending != hashlib.sha256(pending).hexdigest()
+        or program.spec.digest != attempt.spec_digest
+        or record.get("version") != 1
+        or record.get("program") != program.program_id
+        or record.get("work_unit") != attempt.work_unit_id
+        or record.get("attempt") != attempt.attempt_id
+        or not isinstance(subject, dict)
+        or type(reference) is not str
+    ):
+        raise ValueError("owner rejection requires the exact pending candidate and current Program revision")
+    exact = cast(dict[str, object], subject)
+    previous = store.artifact(operation_id, "verification:" + reference.removeprefix("sha256:"))
+    retained = object_from(previous)
+    if (
+        exact.get("attempt_digest") != attempt.digest
+        or exact.get("spec_digest") != program.spec.digest
+        or exact.get("policy_digest") != policy.reference.digest
+        or reference != "sha256:" + hashlib.sha256(previous).hexdigest()
+        or retained.get("subject") != exact
+        or retained.get("policy") != policy.reference.payload()
+        or not isinstance(retained.get("candidate"), dict)
+        or not isinstance(retained.get("evidence"), list)
+    ):
+        raise ValueError("pending verification differs from the retained exact candidate")
+    owner = program.spec.authority.owner_id
+    rejected = manifest_bytes(
+        {
+            "candidate": retained["candidate"],
+            "subject": exact,
+            "evidence": retained["evidence"],
+            "findings": [
+                {
+                    "finding_id": f"owner:{attempt.attempt_id}",
+                    "fingerprint": "owner-rejection",
+                    "subject": exact,
+                    "reason": decision.reason,
+                }
+            ],
+        }
+    )
+    store.reject_owner_candidate(
+        program.program_id,
+        program.revision,
+        attempt.attempt_id,
+        decision.effect_key(owner),
+        {
+            "manifest": "sha256:" + hashlib.sha256(rejected).hexdigest(),
+            "product_review_status": None,
+            "reason": "owner rejected exact artifact revision",
+            "review_operation_id": None,
+            "owner_decision": {"version": 1, "owner": owner, **asdict(decision)},
+        },
+        rejected,
+    )
+    return "rejected"
 
 
 class Collector(Protocol):
@@ -780,12 +849,14 @@ def receive_candidate(
     proposal = CandidateResult(f"candidate:{attempt_id}", candidate, outputs)
     pending = store.find_artifact(operation_id, "pending-owner-candidate") if owner_required else None
     if owner_decision is not None and (
-        not owner_required
+        not owner_decision.accept
+        or not owner_required
         or pending is None
         or owner_decision.pending != hashlib.sha256(pending).hexdigest()
         or owner_decision.expected_revision != program.revision
     ):
         raise ValueError("owner decision requires the exact pending candidate and current Program revision")
+
     checks = collection.checks if admitted_checks is None else admitted_checks
     review_request: ProductReviewRequest | None = None
     review_checks: DurableProductReviewChecks | None = None
@@ -934,24 +1005,6 @@ def receive_candidate(
             return "awaiting_owner_acceptance"
         decision = {"version": 1, "owner": program.spec.authority.owner_id, **asdict(owner_decision)}
         effect_key = owner_decision.effect_key(program.spec.authority.owner_id)
-        if not owner_decision.accept:
-            finding = Finding(f"owner:{attempt_id}", "owner-rejection", result.subject, owner_decision.reason)
-            rejected = manifest_bytes(asdict(RejectedResult(proposal, result.subject, result.evidence, (finding,))))
-            cast(OwnerCandidateStore, store).reject_owner_candidate(
-                program.program_id,
-                program.revision,
-                attempt_id,
-                effect_key,
-                {
-                    "manifest": "sha256:" + hashlib.sha256(rejected).hexdigest(),
-                    "product_review_status": None,
-                    "reason": "owner rejected exact artifact revision",
-                    "review_operation_id": None,
-                    "owner_decision": decision,
-                },
-                rejected,
-            )
-            return "rejected"
         acceptance["owner_decision"] = decision
     store.admit_with_intent(
         program.program_id,
