@@ -288,7 +288,7 @@ class OrdinaryProgram:
     def _execution_reference(self) -> str:
         if self.artifact_binding is None:
             return "basic-harness-policy:" + digest(self.execution_profile)
-        return "artifact-pull-policy:v3:" + digest(
+        return "artifact-pull-policy:v4:" + digest(
             encode(
                 [
                     self.execution_profile.decode(),
@@ -298,6 +298,7 @@ class OrdinaryProgram:
                     self.verification.reviewer_required,
                     None if self.review_binding is None else asdict(self.review_binding),
                     sorted(self.policy.evidence_producers),
+                    getattr(self.knowledge, "scope_reference", None),
                 ]
             )
         )
@@ -516,7 +517,12 @@ class OrdinaryProgram:
         ):
             raise IntakeRefused("knowledge binding does not establish current applicability for artifact Programs")
         fact = knowledge.content(subject.key, subject.revision)
-        if knowledge.binding != binding or self.knowledge is not knowledge:
+        if (
+            knowledge.binding != binding
+            or self.knowledge is not knowledge
+            or not isinstance(getattr(knowledge, "scope_reference", None), str)
+            or self.execution_reference != self._execution_reference()
+        ):
             raise IntakeRefused("configured artifact knowledge source changed during observation")
         return fact
 
@@ -1586,20 +1592,47 @@ class OrdinaryWorkClient:
             data = manifest_bytes(asdict(RejectedResult(result, request.subject, (), findings)))
             reference = "sha256:" + digest(data)
             rejection = f"rejection:{attempt.attempt_id}"
-            app.store.intent(
-                rejection,
-                rejection,
-                {
-                    "manifest": reference,
-                    "product_review_status": recovered.status.value,
-                    "reason": (
-                        "original exact review requests changes"
-                        if changes
-                        else "original review delivery authoritatively absent; no automatic resend"
-                    ),
-                    "review_operation_id": recovered.operation.operation_id,
-                },
-            )
+            prior = app.store.find_operation(rejection)
+            if prior is not None:
+                payload = object_from(encode(object_from(prior.request_json.encode())["request"]))
+                old_reference = payload.get("manifest")
+                if (
+                    prior.effect_key != rejection
+                    or payload.get("review_operation_id") != recovered.operation.operation_id
+                    or payload.get("product_review_status") != recovered.status.value
+                    or not isinstance(old_reference, str)
+                    or not re.fullmatch(r"sha256:[0-9a-f]{64}", old_reference)
+                    or (not changes and old_reference != reference)
+                ):
+                    raise IntakeRefused("retained rejection intent differs from recovered review")
+                if old_reference != reference:
+                    retained_result = app.store.artifact(
+                        handoff.claim.operation_id, "verification:" + old_reference[7:]
+                    )
+                    original = object_from(retained_result)
+                    if (
+                        old_reference != "sha256:" + digest(retained_result)
+                        or original.get("subject") != object_from(data)["subject"]
+                        or original.get("candidate") != object_from(data)["candidate"]
+                        or "satisfaction" in original
+                    ):
+                        raise IntakeRefused("retained verification differs from recovered review subject")
+                    reference, data = old_reference, retained_result
+            else:
+                app.store.intent(
+                    rejection,
+                    rejection,
+                    {
+                        "manifest": reference,
+                        "product_review_status": recovered.status.value,
+                        "reason": (
+                            "original exact review requests changes"
+                            if changes
+                            else "original review delivery authoritatively absent; no automatic resend"
+                        ),
+                        "review_operation_id": recovered.operation.operation_id,
+                    },
+                )
             app.store.record_work_completion(handoff.claim.operation_id, reference)
             app.store.finalize_artifact(rejection, "rejected-result", data)
             return "rejected" if changes else "review_absent"

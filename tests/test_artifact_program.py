@@ -40,6 +40,7 @@ from creatidy_kernel.core.verification import (
 )
 from creatidy_kernel.core.work_budget import WorkBudgetPolicy, WorkKind
 from creatidy_kernel.ports.application import OwnerCandidateDecision
+from creatidy_kernel.ports.drivers import Knowledge
 from creatidy_kernel.ports.ordinary import OrdinaryHandoff, OrdinaryProgram, OrdinaryWorkClient
 from creatidy_kernel.ports.outcome_export import PRIVATE_METADATA, export_private_outcome
 from creatidy_kernel.ports.ownership import WorkOwnership
@@ -141,6 +142,8 @@ def _settle(client: OrdinaryWorkClient, handoff: OrdinaryHandoff, receipt: str) 
         "historical",
         "unapproved-checker",
         "changed-producers",
+        "changed-root",
+        "interrupted-rejection",
     ],
 )
 def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -271,7 +274,14 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, mon
 
     db = root / "state.db"
 
-    def setup(store: SQLiteProgramStore, name: str, *, create: bool = True, owner_policy: OwnerPolicy = policy):
+    def setup(
+        store: SQLiteProgramStore,
+        name: str,
+        *,
+        create: bool = True,
+        owner_policy: OwnerPolicy = policy,
+        source_producer: Knowledge | None = None,
+    ) -> tuple[OrdinaryProgram, OrdinaryArtifactWorkspace, WorkOwnership, WorkOwnership]:
         owned = DescriptorWorkspace(workspaces, name, create=create)
         workspace = OrdinaryArtifactWorkspace(store, owned, custody, deadline, "schema-v1", verify)
         app = OrdinaryProgram(
@@ -284,7 +294,7 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, mon
             clock,
             execution_profile=PROFILE,
             artifact_binding=workspace.artifact_binding,
-            knowledge=knowledge,
+            knowledge=knowledge if source_producer is None else source_producer,
             review_binding=REVIEW_BINDING,
         )
         worker = WorkOwnership(store, WORKER, owned, mode=HandoffMode.PULL, profile=COOPERATIVE_PROFILE)
@@ -336,11 +346,11 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, mon
             historical.require_current(clock())  # Fresh retrieval and readable history do not prove applicability.
             assert historical.complete and historical.subject.revision == "1"
             assert object_from(historical.native)["status"] == "historical"
-            app.knowledge = confluence
+            historical_app, _, _, _ = setup(store, "historical-source", source_producer=confluence)
             pinned_plan = replace(plan, sources=tuple((name, historical.subject) for name, _ in plan.sources))
-            proposal = app.propose_artifacts("sensor", "Synthetic sensor summary", pinned_plan)
+            proposal = historical_app.propose_artifacts("sensor", "Synthetic sensor summary", pinned_plan)
             with pytest.raises(IntakeRefused, match="current applicability"):
-                app.approve(proposal, decision_id="fixture-go", expires_at=deadline)
+                historical_app.approve(proposal, decision_id="fixture-go", expires_at=deadline)
             assert store.find_operation("ordinary-program:approval:fixture-go") is None
             return
         proposal = app.propose_artifacts("sensor", "Synthetic sensor summary", plan)
@@ -405,6 +415,25 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, mon
 
     with SQLiteProgramStore(db, boot_clock=boot_clock) as store:
         client = bind(store, "make-dataset", create=False)
+        if scenario == "changed-root":
+            other_root = root / "other-source"
+            other_root.mkdir()
+            for _, subject in plan.sources:
+                (other_root / subject.key).write_bytes((source_root / subject.key).read_bytes())
+            other = LocalDocumentKnowledge(selected.binding, other_root, clock, lambda _subject, _now: True)
+            changed, workspace, worker, control = setup(store, "other-source-work", source_producer=other)
+            with pytest.raises(IntakeRefused):
+                changed.recover("fixture-go")
+            client.application.knowledge = other
+            with pytest.raises(IntakeRefused):
+                client.decide_artifact(OWNER, dataset_work, vote)
+            client.application.knowledge = knowledge
+            assert client.decide_artifact(OWNER, dataset_work, vote) == "accepted"
+            client.control.release(dataset_work.claim, evidence="original accepted scope settled")
+            renewed = changed.approve(client.approved.proposal, decision_id="other-source-go", expires_at=deadline)
+            replacement = changed.client(renewed, WORKER, workspace, worker, control, review)
+            replacement.request("other-root-dataset", work_unit="dataset", lease_seconds=20)
+            return
         assert store.history("sensor") == before and client.approved.expires_at == deadline
         with pytest.raises(IntakeRefused):
             client.decide_artifact(WORKER, dataset_work, vote)
@@ -505,6 +534,41 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, mon
         assert report.read_artifact_input(report_work, "dataset") == dataset_bytes
         failed_output = _publish(custody_root, b"# Synthetic report\n\nSum: 41\n")
         _submit(report, report_work, "report", failed_output)
+        if scenario == "interrupted-rejection":
+            finalize = store.finalize_artifact
+
+            def interrupt(op: str, name: str, data: bytes) -> str:
+                if name == "rejected-result":
+                    raise RuntimeError("synthetic interruption")
+                return finalize(op, name, data)
+
+            with monkeypatch.context() as fault:
+                fault.setattr(store, "finalize_artifact", interrupt)
+                with pytest.raises(RuntimeError, match="synthetic interruption"):
+                    _settle(report, report_work, "report-first-settled")
+            rejection_id = f"rejection:{report_work.attempt.attempt_id}"
+            original_intent = store.operation(rejection_id)
+            manifest = object_from(encode(object_from(original_intent.request_json.encode())["request"]))["manifest"]
+            assert isinstance(manifest, str)
+            original_result = store.artifact(report_work.claim.operation_id, "verification:" + manifest[7:])
+            store.close()
+            (custody_root / failed_output.locator).unlink()
+            with SQLiteProgramStore(db, boot_clock=boot_clock) as reopened:
+                recovered = bind(reopened, "report-first", create=False)
+                assert recovered.report(report_work) == "rejected"
+                assert reopened.operation(rejection_id) == original_intent
+                assert reopened.artifact(rejection_id, "rejected-result") == original_result
+                recovered.control.release(report_work.claim, evidence="recovered rejection settled")
+                retry = bind(reopened, "after-interruption")
+                work = retry.request(
+                    "after-interruption",
+                    work_unit="report",
+                    lease_seconds=20,
+                    remediation_of=report_work.attempt.attempt_id,
+                )
+                assert work.attempt.remediation_of == report_work.attempt.attempt_id
+            assert (review.calls, review.lookups) == (2, 0)
+            return
         review.unknown = True
         assert _settle(report, report_work, "report-first-settled") == "review_unknown"
         assert report.report(report_work) == "review_unknown" and review.calls == 2

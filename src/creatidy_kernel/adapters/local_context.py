@@ -66,6 +66,13 @@ class LocalDocumentKnowledge:
     def _identity(info: os.stat_result) -> tuple[int, ...]:
         return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_mode, info.st_nlink)
 
+    @property
+    def scope_reference(self) -> str:
+        """Identify the configured root without publishing its path in approval records."""
+        root = self._configuration[1]
+        device, inode = self.root_identity
+        return hashlib.sha256(f"{device}:{inode}:".encode() + os.fsencode(root)).hexdigest()
+
     def snapshot(self, key: str) -> DriverFact:
         return self._read(key, None)
 
