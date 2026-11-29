@@ -1544,8 +1544,6 @@ class OrdinaryWorkClient:
     def _recover_artifact_review(self, handoff: OrdinaryHandoff, program: Program) -> str | None:
         """Reconcile the original review before asking live producers for evidence again."""
         app, attempt = self.application, handoff.attempt
-        if not app.verification.reviewer_required:
-            return None
         retained = cast(ArtifactWorkspace, self.workspace).retained_candidate(attempt, handoff.claim)
         if retained is None:
             return None
@@ -1565,6 +1563,21 @@ class OrdinaryWorkClient:
             program.attempt(attempt.attempt_id).actor_id,
             policy,
         )
+        rejection = f"rejection:{attempt.attempt_id}"
+        prior = app.store.find_operation(rejection)
+        payload = None if prior is None else object_from(encode(object_from(prior.request_json.encode())["request"]))
+        if payload is not None and payload.get("product_review_status") is None:
+            if (
+                prior is None
+                or prior.effect_key != rejection
+                or payload.get("review_operation_id") is not None
+                or "owner_decision" in payload
+            ):
+                raise IntakeRefused("retained technical rejection differs from the original Attempt")
+            self._finish_retained_artifact_rejection(handoff, program, request, payload.get("manifest"))
+            return "rejected"
+        if not app.verification.reviewer_required:
+            return None
         operation = app.store.find_operation(product_review_operation_id(request))
         if operation is None or not operation.attempts:
             return None
@@ -1591,10 +1604,7 @@ class OrdinaryWorkClient:
             findings = () if receipt is None else receipt.findings
             data = manifest_bytes(asdict(RejectedResult(result, request.subject, (), findings)))
             reference = "sha256:" + digest(data)
-            rejection = f"rejection:{attempt.attempt_id}"
-            prior = app.store.find_operation(rejection)
-            if prior is not None:
-                payload = object_from(encode(object_from(prior.request_json.encode())["request"]))
+            if prior is not None and payload is not None:
                 old_reference = payload.get("manifest")
                 if (
                     prior.effect_key != rejection
@@ -1606,18 +1616,8 @@ class OrdinaryWorkClient:
                 ):
                     raise IntakeRefused("retained rejection intent differs from recovered review")
                 if old_reference != reference:
-                    retained_result = app.store.artifact(
-                        handoff.claim.operation_id, "verification:" + old_reference[7:]
-                    )
-                    original = object_from(retained_result)
-                    if (
-                        old_reference != "sha256:" + digest(retained_result)
-                        or original.get("subject") != object_from(data)["subject"]
-                        or original.get("candidate") != object_from(data)["candidate"]
-                        or "satisfaction" in original
-                    ):
-                        raise IntakeRefused("retained verification differs from recovered review subject")
-                    reference, data = old_reference, retained_result
+                    self._finish_retained_artifact_rejection(handoff, program, request, old_reference)
+                    return "rejected"
             else:
                 app.store.intent(
                     rejection,
@@ -1637,6 +1637,27 @@ class OrdinaryWorkClient:
             app.store.finalize_artifact(rejection, "rejected-result", data)
             return "rejected" if changes else "review_absent"
         return None
+
+    def _finish_retained_artifact_rejection(
+        self, handoff: OrdinaryHandoff, program: Program, request: ProductReviewRequest, reference: object
+    ) -> None:
+        app = self.application
+        self._check_work(check_sources=False)
+        if app.store.load(program.program_id).revision != program.revision:
+            raise IntakeRefused("Program changed during rejection recovery")
+        if not isinstance(reference, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", reference):
+            raise IntakeRefused("retained rejection lacks a verification reference")
+        data = app.store.artifact(handoff.claim.operation_id, "verification:" + reference[7:])
+        original = object_from(data)
+        if (
+            reference != "sha256:" + digest(data)
+            or original.get("subject") != object_from(manifest_bytes(asdict(request.subject)))
+            or original.get("candidate") != object_from(manifest_bytes(asdict(request.candidate)))
+            or "satisfaction" in original
+        ):
+            raise IntakeRefused("retained verification differs from the rejected subject")
+        app.store.record_work_completion(handoff.claim.operation_id, reference)
+        app.store.finalize_artifact(f"rejection:{handoff.attempt.attempt_id}", "rejected-result", data)
 
     def _report(
         self,

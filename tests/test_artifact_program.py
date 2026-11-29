@@ -144,6 +144,7 @@ def _settle(client: OrdinaryWorkClient, handoff: OrdinaryHandoff, receipt: str) 
         "changed-producers",
         "changed-root",
         "interrupted-rejection",
+        "interrupted-technical-rejection",
     ],
 )
 def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -533,8 +534,11 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, mon
         custody_available = True
         assert report.read_artifact_input(report_work, "dataset") == dataset_bytes
         failed_output = _publish(custody_root, b"# Synthetic report\n\nSum: 41\n")
+        technical = scenario == "interrupted-technical-rejection"
+        if technical:
+            failed_output = _publish(custody_root, b"invalid report")
         _submit(report, report_work, "report", failed_output)
-        if scenario == "interrupted-rejection":
+        if scenario == "interrupted-rejection" or technical:
             finalize = store.finalize_artifact
 
             def interrupt(op: str, name: str, data: bytes) -> str:
@@ -551,6 +555,7 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, mon
             manifest = object_from(encode(object_from(original_intent.request_json.encode())["request"]))["manifest"]
             assert isinstance(manifest, str)
             original_result = store.artifact(report_work.claim.operation_id, "verification:" + manifest[7:])
+            original_checks = tuple(checks_seen)
             store.close()
             (custody_root / failed_output.locator).unlink()
             with SQLiteProgramStore(db, boot_clock=boot_clock) as reopened:
@@ -567,7 +572,8 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, mon
                     remediation_of=report_work.attempt.attempt_id,
                 )
                 assert work.attempt.remediation_of == report_work.attempt.attempt_id
-            assert (review.calls, review.lookups) == (2, 0)
+            assert (review.calls, review.lookups) == (1 if technical else 2, 0)
+            assert tuple(checks_seen) == original_checks
             return
         review.unknown = True
         assert _settle(report, report_work, "report-first-settled") == "review_unknown"
