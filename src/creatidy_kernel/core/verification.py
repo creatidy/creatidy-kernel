@@ -395,6 +395,7 @@ def verify_candidate(
     reference_id: str,
     now: int,
     clock: Callable[[], int] | None = None,
+    allowed_producers: frozenset[str] | None = None,
 ) -> AcceptedResult | RejectedResult:
     """Run required trusted checks; only matching fresh evidence permits satisfaction."""
     if type(program) is not Program or type(candidate) is not CandidateResult or type(policy) is not VerificationPolicy:
@@ -472,6 +473,7 @@ def verify_candidate(
             and item.check == name
             and item.subject == subject
             and item.producer != attempt.actor_id
+            and (allowed_producers is None or item.producer in allowed_producers)
             and item.observed_at <= decision_time <= item.fresh_until
             and item.passed
             and (
@@ -497,6 +499,7 @@ def verify_candidate(
             and item.check == name
             and item.subject == subject
             and item.producer != attempt.actor_id
+            and (allowed_producers is None or item.producer in allowed_producers)
             and item.observed_at <= now <= item.fresh_until
             and (
                 name != "independent_review"

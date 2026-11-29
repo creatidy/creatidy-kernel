@@ -155,6 +155,37 @@ def export_private_outcome(
         proposal = proposal_from(raw)
         if proposal.program_id != program_id:
             raise ValueError("original ordinary proposal belongs to another Program")
+        if proposal.artifact_plan is not None:
+            spec = attempt.spec
+            stage = next((item for item in proposal.artifact_plan.stages if item.unit == spec.work_unit_id), None)
+            profile = spec.allocation_reference
+            if (
+                stage is None
+                or profile is None
+                or not re.fullmatch(r"artifact-pull-policy:v2:[0-9a-f]{64}", profile)
+                or InputBinding("ordinary:artifact-profile", profile) not in spec.effective_inputs
+                or InputBinding(
+                    f"ordinary:stage:{stage.unit}", "sha256:" + hashlib.sha256(encode(stage.payload)).hexdigest()
+                )
+                not in spec.effective_inputs
+                or not all(
+                    InputBinding(name, source.reference) in spec.effective_inputs
+                    for name, source in proposal.artifact_plan.sources
+                    if name in stage.inputs
+                )
+            ):
+                raise ValueError("artifact proposal differs from its original Attempt")
+            native_subject_output.append(
+                {
+                    "attempt": ref("attempt", attempt.attempt_id),
+                    "work_unit": ref("work-unit", spec.work_unit_id),
+                    "driver": "ordinary-proposal-v4",
+                    "proposal": ref("digest", proposal_digest),
+                    "profile": ref("policy", profile),
+                    "current_remote_state": None,
+                }
+            )
+            continue
         if InputBinding("ordinary-declaration", "sha256:" + proposal_digest) not in attempt.spec.effective_inputs:
             raise ValueError("ordinary proposal differs from its original Attempt")
         qualified_matches = [item for item in proposal.qualified_drafts if item.task_id == attempt.spec.work_unit_id]
@@ -1263,7 +1294,15 @@ def export_private_outcome(
             request = _mapping(_mapping(json.loads(rejection.request_json)).get("request"))
             verification_data, verification_reference = artifact, request.get("manifest")
             status = request.get("product_review_status")
-            if status not in {None, "approved", "changes_requested", "owner_decision_needed", "comment", "invalid"}:
+            if status not in {
+                None,
+                "approved",
+                "changes_requested",
+                "owner_decision_needed",
+                "comment",
+                "invalid",
+                "absent",
+            }:
                 raise ValueError("invalid recorded review decision")
             decisions.append(
                 {
@@ -1285,6 +1324,30 @@ def export_private_outcome(
             verification_reference = request.get("manifest")
             if verification_data is None:
                 raise ValueError("accepted verification evidence is missing")
+        disposition = acceptance if acceptance is not None else rejection
+        if disposition is not None and verification_data is not None:
+            payload = _mapping(_mapping(json.loads(disposition.request_json)).get("request"))
+            if payload.get("owner_decision") is not None:
+                decision_record = _mapping(payload["owner_decision"])
+                pending = store.find_artifact(runtime_id, "pending-owner-candidate")
+                if (
+                    decision_record.get("version") != 1
+                    or decision_record.get("accept") is not (acceptance is not None)
+                    or pending is None
+                    or decision_record.get("pending") != hashlib.sha256(pending).hexdigest()
+                    or _mapping(json.loads(pending)).get("subject")
+                    != _mapping(json.loads(verification_data)).get("subject")
+                ):
+                    raise ValueError("owner decision differs from its original pending candidate")
+                decisions.append(
+                    {
+                        "attempt": ref("attempt", attempt.attempt_id),
+                        "operation": ref("operation", disposition.operation_id),
+                        "owner_decision": "accepted" if acceptance is not None else "rejected",
+                        "owner_decision_reference": ref("owner-decision", disposition.effect_key),
+                        "verification_manifest": ref("artifact", verification_reference),
+                    }
+                )
         recorded_manifests: dict[str, bytes] = {}
         if verification_data is not None:
             if type(verification_reference) is not str:

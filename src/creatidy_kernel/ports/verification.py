@@ -139,6 +139,7 @@ class ProductReviewStatus(StrEnum):
     COMMENT = "comment"
     OWNER_DECISION_NEEDED = "owner_decision_needed"
     INVALID = "invalid"
+    ABSENT = "absent"
     UNKNOWN = "unknown"
 
 
@@ -427,6 +428,12 @@ def dispatch_product_review(
         raise ValueError("product review request differs from its immutable intent")
     receipt_bytes = store.find_artifact(operation_id, "review-receipt")
     operation = store.operation(operation_id)
+    absence = f"product-review-absent:{operation.request_digest}:{operation.fence}"
+    if operation.status == "rejected":
+        if not reconcile_only or receipt_bytes is not None:
+            raise ValueError("the original review has a terminal absence disposition")
+        store.record_work_settlement(operation_id, absence, expected_fence=operation.fence)
+        return ProductReviewResult(ProductReviewStatus.ABSENT, operation, None, None)
     if receipt_bytes is not None:
         receipt = decode_product_review_receipt(receipt_bytes)
         _validate_review_receipt(request, receipt, producer_binding)
@@ -475,6 +482,10 @@ def dispatch_product_review(
             status, evidence = _review_outcome(request, receipt)
             store.record_work_settlement(operation_id, reference, expected_fence=operation.fence)
             return ProductReviewResult(status, operation, receipt, evidence)
+        if reconcile_only:
+            operation = store.observe(operation_id, operation.fence, absence, "rejected", reference=absence)
+            store.record_work_settlement(operation_id, absence, expected_fence=operation.fence)
+            return ProductReviewResult(ProductReviewStatus.ABSENT, operation, None, None)
         operation = store.reconcile(
             operation_id,
             operation.fence,

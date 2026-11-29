@@ -4,6 +4,7 @@
 import json
 from collections.abc import Callable, Mapping
 from dataclasses import replace
+from decimal import Decimal
 from pathlib import Path
 from typing import cast
 
@@ -26,6 +27,7 @@ from creatidy_kernel.core.execution import OperationKey
 from creatidy_kernel.core.external_artifacts import ExternalArtifact
 from creatidy_kernel.core.intake import IntakeRefused, OwnerPolicy, digest, encode, object_from
 from creatidy_kernel.core.ordinary import ArtifactPlan, ArtifactStage
+from creatidy_kernel.core.outcomes import Provenance, UsageObservation
 from creatidy_kernel.core.ownership import COOPERATIVE_PROFILE, HandoffMode, OwnershipConflict
 from creatidy_kernel.core.verification import (
     Evidence,
@@ -39,6 +41,7 @@ from creatidy_kernel.core.verification import (
 from creatidy_kernel.core.work_budget import WorkBudgetPolicy, WorkKind
 from creatidy_kernel.ports.application import OwnerCandidateDecision
 from creatidy_kernel.ports.ordinary import OrdinaryHandoff, OrdinaryProgram, OrdinaryWorkClient
+from creatidy_kernel.ports.outcome_export import PRIVATE_METADATA, export_private_outcome
 from creatidy_kernel.ports.ownership import WorkOwnership
 from creatidy_kernel.ports.verification import ReviewLookup, ReviewLookupStatus, ReviewProducerBinding
 
@@ -128,7 +131,15 @@ def _settle(client: OrdinaryWorkClient, handoff: OrdinaryHandoff, receipt: str) 
 
 
 @pytest.mark.parametrize(
-    "scenario", ["journey", "invalid-domain-content", "lost-review-and-custody", "absent-review", "historical"]
+    "scenario",
+    [
+        "journey",
+        "invalid-domain-content",
+        "lost-review-and-custody",
+        "absent-review",
+        "historical",
+        "unapproved-checker",
+    ],
 )
 def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, monkeypatch: pytest.MonkeyPatch) -> None:
     invalid_dataset = scenario == "invalid-domain-content"
@@ -176,13 +187,23 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, mon
             return super().content(key, revision)
 
     knowledge = DelayedKnowledge(selected.binding, source_root, clock, lambda _subject, _now: can_read)
-    custody = LocalArtifactCustody(custody_root, "fixture-custody", lambda _: can_read and custody_available)
+    withdrawn_locators: set[str] = set()
+    custody = LocalArtifactCustody(
+        custody_root,
+        "fixture-custody",
+        lambda item: can_read and custody_available and item.locator not in withdrawn_locators,
+    )
     plan = ArtifactPlan(
         (
             ArtifactStage("dataset", "Aggregate pinned readings", (), ("readings", "settings"), ("dataset",), True),
             ArtifactStage("report", "Summarize the accepted dataset", ("dataset",), ("dataset",), ("report",), True),
             ArtifactStage(
-                "image", "Render the accepted report", ("dataset", "report"), ("dataset", "report"), ("image",), False
+                "image",
+                "Render the accepted report",
+                ("dataset", "report"),
+                ("dataset", "readings", "report"),
+                ("image",),
+                False,
             ),
             ArtifactStage("unrelated", "Produce an independent note", (), (), ("note",), False),
         ),
@@ -238,7 +259,7 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, mon
             f"schema:{subject.candidate_digest}",
             name,
             subject,
-            "fixture-checker",
+            "unapproved-checker" if scenario == "unapproved-checker" else "fixture-checker",
             "1",
             f"fixture:{subject.custody_manifest}",
             clock(),
@@ -348,6 +369,14 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, mon
         _submit(client, dataset_work, "dataset", dataset)
         with pytest.raises(OwnershipConflict):
             client.report(dataset_work)
+        if scenario == "unapproved-checker":
+            with pytest.raises(ValueError, match="evidence producer"):
+                _settle(client, dataset_work, "unapproved-checker-settled")
+            with pytest.raises(ValueError, match="evidence producer"):
+                client.report(dataset_work)  # The retained passing receipt is still unapproved.
+            assert len(checks_seen) == 1 and review.calls == 0
+            assert not store.operations("product-review:") and not store.load("sensor").satisfactions
+            return
         if invalid_dataset:
             assert _settle(client, dataset_work, "invalid-dataset-settled") == "rejected"
             attempt_id = dataset_work.attempt.attempt_id
@@ -466,19 +495,38 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, mon
         assert replacement.calls == replacement.lookups == 0 and store.operation(review_id) == original_review
         report.reviewer = review
         if scenario == "absent-review":
-            # The producer can now prove the original dispatch has no receipt. Even
-            # authoritative absence does not turn a recovery-only report into a send.
+            review.unknown = True
+            assert report.report(report_work) == "review_unknown"
+            with pytest.raises(OwnershipConflict):
+                report.control.release(report_work.claim, evidence="review still unknown")
+            with pytest.raises(IntakeRefused, match="no ready obligation"):
+                report.request(
+                    "unknown-remediation",
+                    work_unit="report",
+                    lease_seconds=20,
+                    remediation_of=report_work.attempt.attempt_id,
+                )
+            review.unknown = False
             review.result = None
             checks_before = tuple(checks_seen)
-            for lookup_count in (1, 2):
-                assert report.report(report_work) == "review_unknown"
-                op = store.operation(review_id)
-                assert (op.attempts, op.fence, op.retry_proof) == (1, original_review.fence, "absent")
-                assert (review.calls, review.lookups) == (2, lookup_count)
+            assert report.report(report_work) == "review_absent"
+            op = store.operation(review_id)
+            assert (op.attempts, op.fence, op.status) == (1, original_review.fence, "rejected")
+            store.close()
+            with SQLiteProgramStore(db, boot_clock=boot_clock) as reopened:
+                report = bind(reopened, "report-first", create=False)
+                assert report.report(report_work) == "review_absent"
+                report.control.release(report_work.claim, evidence="authoritative absence; original task settled")
+                repair = bind(reopened, "report-after-absence")
+                replacement_work = repair.request(
+                    "after-absence", work_unit="report", lease_seconds=20, remediation_of=report_work.attempt.attempt_id
+                )
+                assert replacement_work.attempt.remediation_of == report_work.attempt.attempt_id
+                assert reopened.find_artifact(review_id, "review-receipt") is None
+                assert reopened.find_operation(f"acceptance:{report_work.attempt.attempt_id}") is None
+                assert len(reopened.load("sensor").satisfactions) == 1
+            assert (review.calls, review.lookups) == (2, 2)
             assert tuple(checks_seen) == checks_before
-            assert store.find_artifact(review_id, "review-receipt") is None
-            assert store.find_operation(f"acceptance:{report_work.attempt.attempt_id}") is None
-            assert len(store.load("sensor").satisfactions) == 1
             return
         if scenario == "lost-review-and-custody":
             (custody_root / failed_output.locator).unlink()
@@ -537,6 +585,20 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, mon
         assert (review.calls, review.lookups, len(checks_seen)) == calls
         assert repair.report(repaired) == "rejected"
         assert len(store.load("sensor").satisfactions) == 1
+        store.record_usage(
+            dataset_work.claim.operation_id,
+            UsageObservation(
+                "synthetic-usage",
+                dataset_work.attempt.attempt_id,
+                "synthetic-receipt",
+                "elapsed",
+                "seconds",
+                Decimal(2),
+                Provenance.PROVIDER_REPORT,
+                "fixture-worker",
+                now,
+            ),
+        )
         repair.control.release(repaired.claim, evidence="owner-rejected settled descriptor retained")
         final_report = bind(store, "report-final")
         final_work = final_report.request(
@@ -565,6 +627,13 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, mon
 
     with SQLiteProgramStore(db, boot_clock=boot_clock) as store:
         render = bind(store, "image")
+        metadata = export_private_outcome(store, "sensor", owner_policy=PRIVATE_METADATA)
+        dispositions = cast(list[dict[str, object]], metadata["decisions"])
+        assert {item["owner_decision"] for item in dispositions if "owner_decision" in item} == {"accepted", "rejected"}
+        usages = cast(list[dict[str, object]], metadata["usage_history"])
+        assert any(item["metric"] == "elapsed" and item["quantity"] == "2" for item in usages)
+        assert cast(dict[str, object], metadata["coverage"])["complete_cost"] is None
+        assert reject.reason not in json.dumps(metadata)
         after_reopen = store.history("sensor")
         source.write_bytes(b"[0]")
         with pytest.raises(ValueError):
@@ -580,6 +649,12 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, mon
         render.start(image_work)
         assert render.read_artifact_input(image_work, "report") == report_bytes
         assert render.read_artifact_input(image_work, "dataset") == dataset_bytes
+        assert isinstance(render.read_artifact_input(image_work, "readings"), DriverFact)
+        withdrawn_locators.add(report_artifact.locator)
+        for name in ("dataset", "readings"):
+            with pytest.raises(IntakeRefused, match="outside authorized custody"):
+                render.read_artifact_input(image_work, name)
+        withdrawn_locators.clear()
         image = _publish(custody_root, b"P1\n2 2\n0 1\n1 0\n")
         _submit(render, image_work, "image", image)
         assert _settle(render, image_work, "image-settled") == "accepted"

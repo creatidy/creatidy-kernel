@@ -107,6 +107,7 @@ def remediation_context(store: ApplicationStore, source_attempt_id: str) -> tupl
         ProductReviewStatus.COMMENT.value,
         ProductReviewStatus.INVALID.value,
         ProductReviewStatus.OWNER_DECISION_NEEDED.value,
+        ProductReviewStatus.ABSENT.value,
     }:
         return review_operation_id, []
     if review_operation_id is not None:
@@ -911,6 +912,7 @@ def receive_candidate(
         reference_id=f"accepted:{attempt_id}",
         now=now,
         clock=decision_clock,
+        allowed_producers=external_producers,
     )
     data = manifest_bytes(asdict(result))
     digest = hashlib.sha256(data).hexdigest()

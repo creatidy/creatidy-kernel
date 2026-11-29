@@ -189,14 +189,25 @@ class OrdinaryArtifactWorkspace:
         return subject
 
     def restore(self, attempt: AttemptSpec) -> None:
-        if attempt.workspace_reference != self.reference:
-            raise IntakeRefused("Attempt descriptor workspace differs")
-        for item in attempt.effective_inputs:
-            if item.source_kind == "predecessor":
-                self._read_input(attempt, item.name, retain=False)
+        self._read_predecessors(attempt, None)
 
     def read_artifact_input(self, attempt: AttemptSpec, name: str) -> bytes:
-        return self._read_input(attempt, name, retain=True)
+        data = self._read_predecessors(attempt, name)
+        if data is None:
+            raise IntakeRefused("no authorized external predecessor for this named input")
+        return data
+
+    def _read_predecessors(self, attempt: AttemptSpec, retain_name: str | None) -> bytes | None:
+        if attempt.workspace_reference != self.reference:
+            raise IntakeRefused("Attempt descriptor workspace differs")
+        data = None
+        for item in attempt.effective_inputs:
+            if item.source_kind == "predecessor":
+                retain = item.name == retain_name
+                observed = self._read_input(attempt, item.name, retain=retain)
+                if retain:
+                    data = observed
+        return data
 
     def _read_input(self, attempt: AttemptSpec, name: str, *, retain: bool) -> bytes:
         program = self._store.load(attempt.program_id)

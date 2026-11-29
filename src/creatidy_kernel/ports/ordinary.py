@@ -46,12 +46,19 @@ from creatidy_kernel.core.ordinary_qualified import (
     QualifiedReadiness,
 )
 from creatidy_kernel.core.ownership import HandoffMode, WorkClaim
-from creatidy_kernel.core.verification import CandidateResult, ProductReviewRequest, VerificationPolicy, exact_subject
+from creatidy_kernel.core.verification import (
+    CandidateResult,
+    ProductReviewRequest,
+    RejectedResult,
+    VerificationPolicy,
+    exact_subject,
+)
 from creatidy_kernel.ports.application import (
     Collection,
     ExternalCollection,
     OwnerCandidateDecision,
     OwnerCandidateStore,
+    manifest_bytes,
     receive_candidate,
     reject_pending_candidate,
     remediation_context,
@@ -1283,7 +1290,11 @@ class OrdinaryWorkClient:
                     raise IntakeRefused("remediation must address the selected current obligation")
                 record = app.store.operation(f"rejection:{remediation_of}")
                 disposition = object_from(record.request_json.encode())["request"]
-                if cast(dict[str, object], disposition).get("product_review_status") not in {None, "changes_requested"}:
+                if cast(dict[str, object], disposition).get("product_review_status") not in {
+                    None,
+                    "changes_requested",
+                    "absent",
+                }:
                     raise IntakeRefused(
                         "review uncertainty, comment or owner decision does not authorize automatic remediation"
                     )
@@ -1459,9 +1470,12 @@ class OrdinaryWorkClient:
         if source is not None and any(
             item.name == name and item.reference == source.reference for item in handoff.attempt.effective_inputs
         ):
-            value = self.application.artifact_source_cut(plan, handoff.attempt.work_unit_id, self.approved.expires_at)[
-                name
-            ]
+            value = self.application.artifact_source_cut(
+                plan,
+                handoff.attempt.work_unit_id,
+                self.approved.expires_at,
+                after_reads=lambda: self.workspace.restore(handoff.attempt),
+            )[name]
         else:
             data: bytes | None = None
 
@@ -1520,14 +1534,14 @@ class OrdinaryWorkClient:
             return reject_pending_candidate(app.store, attempt, app.verification, decision)
         return self._report(handoff, expected_revision=decision.expected_revision, owner_decision=decision)
 
-    def _recover_artifact_review(self, handoff: OrdinaryHandoff, program: Program) -> bool:
+    def _recover_artifact_review(self, handoff: OrdinaryHandoff, program: Program) -> str | None:
         """Reconcile the original review before asking live producers for evidence again."""
         app, attempt = self.application, handoff.attempt
         if not app.verification.reviewer_required:
-            return True
+            return None
         retained = cast(ArtifactWorkspace, self.workspace).retained_candidate(attempt, handoff.claim)
         if retained is None:
-            return True
+            return None
         candidate, custody_manifest = retained
         result = CandidateResult(
             f"candidate:{attempt.attempt_id}",
@@ -1546,7 +1560,7 @@ class OrdinaryWorkClient:
         )
         operation = app.store.find_operation(product_review_operation_id(request))
         if operation is None or not operation.attempts:
-            return True
+            return None
         if self.reviewer is None or app.review_binding is None:
             raise IntakeRefused("review recovery requires the original approved producer binding")
         recovered = dispatch_product_review(
@@ -1557,7 +1571,29 @@ class OrdinaryWorkClient:
             producer_binding=app.review_binding,
             reconcile_only=True,
         )
-        return recovered.status is not ProductReviewStatus.UNKNOWN
+        if recovered.status is ProductReviewStatus.UNKNOWN:
+            return "review_unknown"
+        if recovered.status is ProductReviewStatus.ABSENT:
+            self._check_work(check_sources=False)
+            if app.store.load(program.program_id).revision != program.revision:
+                raise IntakeRefused("Program changed during review recovery")
+            data = manifest_bytes(asdict(RejectedResult(result, request.subject, (), ())))
+            reference = "sha256:" + digest(data)
+            rejection = f"rejection:{attempt.attempt_id}"
+            app.store.intent(
+                rejection,
+                rejection,
+                {
+                    "manifest": reference,
+                    "product_review_status": recovered.status.value,
+                    "reason": "original review delivery authoritatively absent; no automatic resend",
+                    "review_operation_id": recovered.operation.operation_id,
+                },
+            )
+            app.store.record_work_completion(handoff.claim.operation_id, reference)
+            app.store.finalize_artifact(rejection, "rejected-result", data)
+            return "review_absent"
+        return None
 
     def _report(
         self,
@@ -1601,6 +1637,8 @@ class OrdinaryWorkClient:
             ):
                 raise IntakeRefused("retained rejection differs from the original exact Attempt")
             status = request.get("product_review_status")
+            if status == "absent":
+                return "review_absent"
             if status in {"owner_decision_needed", "comment", "invalid"}:
                 return cast(str, status)
             if status not in {None, "changes_requested"}:
@@ -1609,8 +1647,9 @@ class OrdinaryWorkClient:
         if plan is not None:
             if expected_revision is not None and historical.revision != expected_revision:
                 raise IntakeRefused("caller expected revision is stale")
-            if not self._recover_artifact_review(handoff, historical):
-                return "review_unknown"
+            recovery = self._recover_artifact_review(handoff, historical)
+            if recovery is not None:
+                return recovery
         self._check_work(attempt.work_unit_id)
         if expected_revision is not None and app.store.load(attempt.program_id).revision != expected_revision:
             raise IntakeRefused("caller expected revision is stale")

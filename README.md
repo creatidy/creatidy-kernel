@@ -643,7 +643,9 @@ budgeted remediation under the original scope, after settled resources are relea
 source or policy need fresh Program approval; changing the original work envelope is not a retry.
 Unavailable custody or context blocks further authority for the affected work, not the historical record.
 An already-dispatched review can reconcile its original receipt independently of current artifact
-availability. Receipt recovery does not resend the review or accept an unavailable result. An expired lease is
+availability. Receipt recovery does not resend the review or accept an unavailable result. An authoritative
+absence report closes the original review without approval, allowing owner release of already-settled resources
+and bounded, explicitly linked remediation; an unknown review still blocks both. An expired lease is
 not settlement; hidden inference or owner attention is not reported as zero.
 
 SQLite schema 8 fences earlier readers before authority. Existing history, Git verification,
