@@ -21,7 +21,7 @@ from creatidy_kernel.adapters.project_drivers import ConfluenceKnowledge
 from creatidy_kernel.adapters.sqlite_store import OperationConflict, SQLiteProgramStore
 from creatidy_kernel.core.authority import Principal
 from creatidy_kernel.core.deadlines import BootClockReading
-from creatidy_kernel.core.domain import AuthorityEnvelope, BudgetPolicy, DomainAction, PolicyReference
+from creatidy_kernel.core.domain import AttemptSpec, AuthorityEnvelope, BudgetPolicy, DomainAction, PolicyReference
 from creatidy_kernel.core.drivers import DriverBinding, DriverFact, DriverSubject
 from creatidy_kernel.core.execution import OperationKey
 from creatidy_kernel.core.external_artifacts import ExternalArtifact
@@ -39,7 +39,7 @@ from creatidy_kernel.core.verification import (
     VerificationPolicy,
 )
 from creatidy_kernel.core.work_budget import WorkBudgetPolicy, WorkKind
-from creatidy_kernel.ports.application import OwnerCandidateDecision
+from creatidy_kernel.ports.application import ExternalCollection, OwnerCandidateDecision
 from creatidy_kernel.ports.drivers import Knowledge
 from creatidy_kernel.ports.ordinary import OrdinaryHandoff, OrdinaryProgram, OrdinaryWorkClient
 from creatidy_kernel.ports.outcome_export import PRIVATE_METADATA, export_private_outcome
@@ -139,6 +139,8 @@ def _settle(client: OrdinaryWorkClient, handoff: OrdinaryHandoff, receipt: str) 
         "invalid-domain-content",
         "lost-review-and-custody",
         "lost-approval-and-custody",
+        "approved-integrity-mismatch",
+        "unreviewed-custody-loss",
         "absent-review",
         "historical",
         "unapproved-checker",
@@ -292,12 +294,12 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, mon
             None,
             OWNER,
             owner_policy,
-            VerificationPolicy(ref, ("artifact_integrity", "schema-v1")),
+            VerificationPolicy(ref, ("artifact_integrity", "schema-v1"), scenario != "unreviewed-custody-loss"),
             clock,
             execution_profile=PROFILE,
             artifact_binding=workspace.artifact_binding,
             knowledge=knowledge if source_producer is None else source_producer,
-            review_binding=REVIEW_BINDING,
+            review_binding=None if scenario == "unreviewed-custody-loss" else REVIEW_BINDING,
         )
         worker = WorkOwnership(store, WORKER, owned, mode=HandoffMode.PULL, profile=COOPERATIVE_PROFILE)
         control = WorkOwnership(store, OWNER, owned, mode=HandoffMode.PULL, profile=COOPERATIVE_PROFILE)
@@ -307,7 +309,14 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, mon
         store: SQLiteProgramStore, name: str, *, create: bool = True, approval: str = "fixture-go"
     ) -> OrdinaryWorkClient:
         app, workspace, worker, control = setup(store, name, create=create)
-        return app.client(app.recover(approval), WORKER, workspace, worker, control, review)
+        return app.client(
+            app.recover(approval),
+            WORKER,
+            workspace,
+            worker,
+            control,
+            review if app.verification.reviewer_required else None,
+        )
 
     def decision(
         store: SQLiteProgramStore, client: OrdinaryWorkClient, handoff: OrdinaryHandoff, key: str, accept: bool
@@ -367,7 +376,9 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, mon
         )
         with pytest.raises(IntakeRefused, match="managed push unavailable"):
             app.client(approved, WORKER, workspace, managed, control, review)
-        client = app.client(approved, WORKER, workspace, worker, control, review)
+        client = app.client(
+            approved, WORKER, workspace, worker, control, review if app.verification.reviewer_required else None
+        )
         slow_second_source = True
         with pytest.raises(ValueError, match="external fact unavailable or stale"):
             client.request("expired-cut", lease_seconds=100, work_unit="dataset")
@@ -460,10 +471,50 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, mon
         custody_available = True
         assert client.decide_artifact(OWNER, dataset_work, vote) == "accepted"
         assert client.decide_artifact(OWNER, dataset_work, vote) == "accepted"
-        assert review.calls == 1 and len(checks_seen) == 1
+        assert review.calls == (0 if scenario == "unreviewed-custody-loss" else 1) and len(checks_seen) == 1
         with pytest.raises(IntakeRefused):
             client.decide_artifact(OWNER, dataset_work, replace(vote, accept=False))
         client.control.release(dataset_work.claim, evidence="accepted dataset workspace settled")
+
+        if scenario == "unreviewed-custody-loss":
+            note = bind(store, "lost-note")
+            work = note.request("lost-note", work_unit="unrelated", lease_seconds=100)
+            note.start(work)
+            output = _publish(custody_root, b"Independent note")
+            _submit(note, work, "note", output)
+            path = custody_root / output.locator
+            note_workspace = cast(OrdinaryArtifactWorkspace, note.workspace)
+            recheck = note_workspace.recheck_collection
+
+            def lose_output(attempt: AttemptSpec, collection: ExternalCollection) -> None:
+                path.unlink()
+                recheck(attempt, collection)
+
+            with monkeypatch.context() as fault:
+                fault.setattr(note.workspace, "recheck_collection", lose_output)
+                with pytest.raises(IntakeRefused, match="custody unavailable"):
+                    _settle(note, work, "lost-note-settled")
+            store.close()
+            with SQLiteProgramStore(db, boot_clock=boot_clock) as reopened:
+                restored = bind(reopened, "lost-note", create=False)
+                withdrawn_locators.add(output.locator)
+                with pytest.raises(IntakeRefused, match="outside authorized custody"):
+                    restored.report(work)
+                assert reopened.find_operation(f"rejection:{work.attempt.attempt_id}") is None
+                withdrawn_locators.clear()
+                assert restored.report(work) == "rejected"
+                assert not reopened.operations("product-review:") and review.calls == 0
+                assert reopened.find_operation(f"acceptance:{work.attempt.attempt_id}") is None
+                restored.control.release(work.claim, evidence="exact custody invalidation settled")
+                repair = bind(reopened, "replace-note")
+                with pytest.raises(IntakeRefused, match="lineage"):
+                    repair.request("unlinked-note", work_unit="unrelated", lease_seconds=20)
+                replacement = repair.request(
+                    "replace-note", work_unit="unrelated", lease_seconds=20, remediation_of=work.attempt.attempt_id
+                )
+                repair.start(replacement)
+                assert b"exact artifact custody invalidated" in repair.context(replacement)
+            return
 
         if scenario == "changed-producers":
             review.reject_first_report = False
@@ -500,7 +551,7 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, mon
             return
 
         report = bind(store, "report-first")
-        if scenario == "lost-approval-and-custody":
+        if scenario in {"lost-approval-and-custody", "approved-integrity-mismatch"}:
             review.reject_first_report = False
         before_request = store.history("sensor")
         before_revision = store.load("sensor").revision
@@ -639,13 +690,23 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, mon
             assert (review.calls, review.lookups) == (2, 2)
             assert tuple(checks_seen) == checks_before
             return
-        if scenario in {"lost-review-and-custody", "lost-approval-and-custody"}:
-            (custody_root / failed_output.locator).unlink()
+        if scenario in {"lost-review-and-custody", "lost-approval-and-custody", "approved-integrity-mismatch"}:
+            path = custody_root / failed_output.locator
+            if scenario == "approved-integrity-mismatch":
+                review.unknown = True
+                path.chmod(0o644)
+                path.write_bytes(b"X" * failed_output.size)
+                path.chmod(0o444)
+                assert report.report(report_work) == "review_unknown"
+                assert store.find_operation(f"rejection:{report_work.attempt.attempt_id}") is None
+                review.unknown = False
+            else:
+                path.unlink()
             checks_before = tuple(checks_seen)
             assert report.report(report_work) == "rejected"
             assert store.operation(review_id).status == "accepted"
             assert store.find_artifact(review_id, "review-receipt") is not None
-            assert store.operation(review_id).attempts == 1 and (review.calls, review.lookups) == (2, 1)
+            assert store.operation(review_id).attempts == 1 and review.calls == 2
             assert store.find_operation(f"acceptance:{report_work.attempt.attempt_id}") is None
             assert len(store.load("sensor").satisfactions) == 1
             report.control.release(report_work.claim, evidence="recovered original review; candidate unavailable")
@@ -673,7 +734,8 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, mon
                     assert review.result.verdict is ProductReviewVerdict.APPROVE
                     assert b"exact reviewed artifact custody lost" in repair.context(retry)
                 assert len(reopened.load("sensor").satisfactions) == 1
-            assert (review.calls, review.lookups) == (2, 1) and tuple(checks_seen) == checks_before
+            assert (review.calls, review.lookups) == (2, 2 if scenario == "approved-integrity-mismatch" else 1)
+            assert tuple(checks_seen) == checks_before
             return
         assert report.report(report_work) == "rejected" and review.calls == 2 and review.lookups == 1
         assert store.operation(review_id).attempts == 1

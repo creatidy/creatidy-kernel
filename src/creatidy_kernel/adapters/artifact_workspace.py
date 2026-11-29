@@ -29,6 +29,10 @@ from creatidy_kernel.ports.application import ExternalCollection
 from creatidy_kernel.ports.ordinary import OrdinaryStore
 
 
+class _ArtifactIntegrityMismatch(IntakeRefused):
+    """An observed byte count or digest contradicts the exact descriptor."""
+
+
 class LocalArtifactCustody:
     """A host-authorized root. No writes, alias lookup, retention or publication API."""
 
@@ -81,7 +85,6 @@ class LocalArtifactCustody:
                 if (
                     not stat.S_ISREG(info.st_mode)
                     or info.st_nlink != 1
-                    or info.st_size != artifact.size
                     or not info.st_mode & 0o444
                     or info.st_mode & 0o222
                     or info.st_dev != self._identity[0]
@@ -94,12 +97,10 @@ class LocalArtifactCustody:
                 while chunk := os.read(fd, min(65536, artifact.size - read + 1)):
                     read += len(chunk)
                     if read > artifact.size:
-                        raise IntakeRefused("external artifact byte length changed")
+                        break
                     sha.update(chunk)
                     if retain:
                         chunks.append(chunk)
-                if read != artifact.size or sha.hexdigest() != artifact.sha256:
-                    raise IntakeRefused("external artifact digest or byte length differs")
                 if self._authorize(artifact) is not True:
                     raise IntakeRefused("external artifact read rights were withdrawn")
                 current = self._open(artifact)
@@ -108,6 +109,8 @@ class LocalArtifactCustody:
                         raise IntakeRefused("external artifact was changed or replaced during the exact read")
                 finally:
                     os.close(current)
+                if read != artifact.size or sha.hexdigest() != artifact.sha256:
+                    raise _ArtifactIntegrityMismatch("external artifact digest or byte length differs")
                 return CustodyReceipt(artifact, self.binding, identity), b"".join(chunks)
             finally:
                 os.close(fd)
@@ -310,6 +313,8 @@ class OrdinaryArtifactWorkspace:
         for name, item in outputs.items():
             try:
                 receipt, _ = self._custody.read(item)
+            except _ArtifactIntegrityMismatch:
+                return True
             except IntakeRefused as error:
                 if isinstance(error.__cause__, FileNotFoundError):
                     return True
