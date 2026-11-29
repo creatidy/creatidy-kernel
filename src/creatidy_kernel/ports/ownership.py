@@ -64,7 +64,7 @@ class OwnershipStore(Protocol):
 
     def claim_owned_operation(self, claim: WorkClaim, operation_id: str, subject: str, lease_seconds: int) -> int: ...
 
-    def check_claim_candidate(self, claim: WorkClaim, subject: str) -> None: ...
+    def check_claim_candidate(self, claim: WorkClaim, subject: str, *, historical_rejection: bool = False) -> None: ...
 
     def record_claim_proof(
         self,
@@ -368,6 +368,12 @@ class WorkOwnership:
         subject = self.observe(claim)
         self._store.check_claim_candidate(claim, subject)
         return subject
+
+    def check_rejected_candidate(self, claim: WorkClaim, retained_subject: str) -> None:
+        """Fence an exact historical rejection without restoring execution authority."""
+        self._caller(claim)
+        self._owner()
+        self._store.check_claim_candidate(claim, retained_subject, historical_rejection=True)
 
     def dispatch(self, claim: WorkClaim, operation_id: str, *, lease_seconds: int) -> int:
         """Return only an outbox delivery fence, not a physical execution receipt."""

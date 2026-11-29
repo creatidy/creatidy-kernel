@@ -1843,14 +1843,14 @@ class SQLiteProgramStore:
         ):
             raise OwnershipConflict("publication/acceptance requires unchanged exact candidate handoff")
 
-    def check_claim_candidate(self, claim: WorkClaim, subject: str) -> None:
+    def check_claim_candidate(self, claim: WorkClaim, subject: str, *, historical_rejection: bool = False) -> None:
         self._assert_writer_thread()
         with (
             self._gate,
             self._workspace_cut((claim.attempt.workspace_reference,), subjects=(claim,)) as readings,
             self._transaction(readings),
         ):
-            self._check_work_claim(claim, settled=True)
+            self._check_work_claim(claim, authority=not historical_rejection, settled=True)
             self._check_claim_candidate(claim, subject)
 
     def submit_claim_candidate(

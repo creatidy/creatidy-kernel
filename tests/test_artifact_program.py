@@ -154,6 +154,7 @@ def _settle(client: OrdinaryWorkClient, handoff: OrdinaryHandoff, receipt: str) 
         "unreviewed-first-collection-loss",
         "unreviewed-verification-loss",
         "unreviewed-check-settlement-loss",
+        "unreviewed-before-check-dispatch",
         "unreviewed-wrong-output",
         "expired-during-review",
         "absent-review",
@@ -168,6 +169,8 @@ def _settle(client: OrdinaryWorkClient, handoff: OrdinaryHandoff, receipt: str) 
         "interrupted-rejection",
         "interrupted-owner-escalation",
         "lost-owner-escalation-reply",
+        "lost-rejection-after-claim-expiry",
+        "before-review-dispatch",
         "order-only-predecessor",
         "interrupted-technical-rejection",
     ],
@@ -256,6 +259,9 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, mon
     single_slot = scenario.startswith("interrupted-owner-") or scenario in {
         "interrupted-technical-completion",
         "lost-owner-escalation-reply",
+        "lost-rejection-after-claim-expiry",
+        "before-review-dispatch",
+        "unreviewed-before-check-dispatch",
     }
     work = WorkBudgetPolicy(tuple((kind, 16) for kind in WorkKind), 1 if single_slot else 8, 4_000_000)
     policy = OwnerPolicy(
@@ -595,6 +601,40 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, mon
             path = custody_root / output.locator
             note_workspace = cast(OrdinaryArtifactWorkspace, note.workspace)
             recheck = note_workspace.recheck_collection
+            if scenario == "unreviewed-before-check-dispatch":
+                dispatch = store.claim_owned_operation
+
+                def interrupt_dispatch(claim: Any, operation: str, subject: str, lease_seconds: int) -> int:
+                    if operation.startswith("verification:"):
+                        assert store.operation(operation).attempts == 0
+                        raise RuntimeError("synthetic pre-dispatch interruption")
+                    return dispatch(claim, operation, subject, lease_seconds)
+
+                before_checks = tuple(checks_seen)
+                with monkeypatch.context() as fault:
+                    fault.setattr(store, "claim_owned_operation", interrupt_dispatch)
+                    with pytest.raises(RuntimeError, match="pre-dispatch interruption"):
+                        _settle(note, work, "lost-note-settled")
+                path.unlink()
+                store.close()
+                with SQLiteProgramStore(db, boot_clock=boot_clock) as reopened:
+                    restored = bind(reopened, "lost-note", create=False)
+                    assert restored.report(work) == "rejected"
+                    checks = reopened.operations(f"verification:{work.attempt.attempt_id}:")
+                    assert len(checks) == 1 and checks[0].attempts == 0
+                    restored.control.release(work.claim, evidence="undispatched check retired")
+                    repair = bind(reopened, "replace-note")
+                    assert (
+                        repair.request(
+                            "replace-note",
+                            work_unit="unrelated",
+                            lease_seconds=20,
+                            remediation_of=work.attempt.attempt_id,
+                        ).attempt.remediation_of
+                        == work.attempt.attempt_id
+                    )
+                assert tuple(checks_seen) == before_checks and review.calls == 0
+                return
             if scenario == "unreviewed-check-settlement-loss":
                 settle = store.record_work_settlement
 
@@ -779,9 +819,32 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, mon
         if technical:
             failed_output = _publish(custody_root, b"invalid report")
         _submit(report, report_work, "report", failed_output)
-        if scenario == "lost-owner-escalation-reply":
-            review.reject_first_report = False
-            review.escalate = True
+        if scenario == "before-review-dispatch":
+            dispatch = store.claim_owned_operation
+
+            def interrupt_review(claim: Any, operation: str, subject: str, lease_seconds: int) -> int:
+                if operation.startswith("product-review:"):
+                    assert store.operation(operation).attempts == 0
+                    raise RuntimeError("synthetic pre-review interruption")
+                return dispatch(claim, operation, subject, lease_seconds)
+
+            with monkeypatch.context() as fault:
+                fault.setattr(store, "claim_owned_operation", interrupt_review)
+                with pytest.raises(RuntimeError, match="pre-review interruption"):
+                    _settle(report, report_work, "before-review-settled")
+            store.close()
+            (custody_root / failed_output.locator).unlink()
+            with SQLiteProgramStore(db, boot_clock=boot_clock) as reopened:
+                restored = bind(reopened, "report-first", create=False)
+                assert restored.report(report_work) == "rejected"
+                release_and_admit(reopened, restored, report_work)
+                assert all(op.attempts == 0 for op in reopened.operations("product-review:") if op.status == "intent")
+            assert (review.calls, review.lookups) == (1, 0)
+            return
+        if scenario in {"lost-owner-escalation-reply", "lost-rejection-after-claim-expiry"}:
+            escalation = scenario == "lost-owner-escalation-reply"
+            review.reject_first_report = not escalation
+            review.escalate = escalation
             review.unknown = True
             assert _settle(report, report_work, "lost-escalation-settled") == "review_unknown"
             with pytest.raises(OwnershipConflict):
@@ -790,11 +853,26 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, mon
             store.close()
             (custody_root / failed_output.locator).unlink()
             review.unknown = False
-            now += 61  # Allow reconciliation of the original dispatch after its lease.
+            now += 61 if escalation else 101
             with SQLiteProgramStore(db, boot_clock=boot_clock) as reopened:
                 restored = bind(reopened, "report-first", create=False)
-                assert restored.report(report_work) == "owner_decision_needed"
-                assert restored.report(report_work) == "owner_decision_needed"
+                status = "owner_decision_needed" if escalation else "rejected"
+                assert restored.report(report_work) == status
+                assert restored.report(report_work) == status
+                if not escalation:
+                    restored.control.release(report_work.claim, evidence="expired claim exact rejection settled")
+                    replacement = bind(reopened, "after-expiry")
+                    assert (
+                        replacement.request(
+                            "after-expiry",
+                            work_unit="report",
+                            lease_seconds=20,
+                            remediation_of=report_work.attempt.attempt_id,
+                        ).attempt.remediation_of
+                        == report_work.attempt.attempt_id
+                    )
+                    assert (review.calls, review.lookups) == (2, 1)
+                    return
                 assert reopened.find_operation(f"acceptance:{report_work.attempt.attempt_id}") is None
                 with pytest.raises(IntakeRefused, match="does not authorize automatic remediation"):
                     restored.request(

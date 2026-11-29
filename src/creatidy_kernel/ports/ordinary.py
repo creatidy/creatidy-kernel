@@ -1702,8 +1702,19 @@ class OrdinaryWorkClient:
         if custody_lost or escalation or status in {ProductReviewStatus.ABSENT, ProductReviewStatus.CHANGES_REQUESTED}:
             self._check_work(check_sources=False)
             if prior is None:
-                BudgetedChecks.settle_retained(app.store, attempt.attempt_id, request.subject, app.verification.checks)
-                self.control.candidate_subject(handoff.claim)
+                if custody_lost and operation is not None and operation.status == "intent" and not operation.attempts:
+                    app.store.record_work_settlement(
+                        operation.operation_id, "exact-review-never-dispatched", expected_fence=0
+                    )
+                BudgetedChecks.settle_retained(
+                    app.store,
+                    attempt.attempt_id,
+                    request.subject,
+                    app.verification.checks,
+                    retire_undispatched=custody_lost,
+                )
+                submitted = app.store.artifact(handoff.claim.operation_id, "ownership-candidate")
+                self.control.check_rejected_candidate(handoff.claim, digest(submitted))
             if app.store.load(program.program_id).revision != program.revision:
                 raise IntakeRefused("Program changed during review recovery")
             if custody_lost and program.attempt(attempt.attempt_id).status.value == "executing":

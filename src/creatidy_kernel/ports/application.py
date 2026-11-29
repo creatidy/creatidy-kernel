@@ -372,12 +372,29 @@ class BudgetedChecks:
 
     @classmethod
     def settle_retained(
-        cls, store: ApplicationStore, attempt_id: str, subject: ExactSubject, checks: tuple[str, ...]
+        cls,
+        store: ApplicationStore,
+        attempt_id: str,
+        subject: ExactSubject,
+        checks: tuple[str, ...],
+        *,
+        retire_undispatched: bool = False,
     ) -> None:
         for name in checks:
             key = cls._key(attempt_id, name, subject)
             cached = store.find_artifact(key, "result")
             if cached is None:
+                if retire_undispatched:
+                    op = store.find_operation(key)
+                    if (
+                        op is not None
+                        and op.status == "intent"
+                        and not op.attempts
+                        and op.effect_key == key
+                        and object_from(op.request_json.encode()).get("request")
+                        == {"subject": asdict(subject), "check": name}
+                    ):
+                        store.record_work_settlement(key, "exact-verification-never-dispatched", expected_fence=0)
                 continue
             op = store.operation(key)
             expected = {"subject": asdict(subject), "check": name}
