@@ -91,11 +91,12 @@ class Review:
         result = self.result
         if (
             self.unknown
-            or result is None
             or operation.request_digest != request_digest
-            or result.review_id != operation.operation_id
+            or (result is not None and result.review_id != operation.operation_id)
         ):
             return ReviewLookup(ReviewLookupStatus.UNKNOWN)
+        if result is None:
+            return ReviewLookup(ReviewLookupStatus.ABSENT)
         return ReviewLookup(ReviewLookupStatus.FOUND, result)
 
 
@@ -126,7 +127,9 @@ def _settle(client: OrdinaryWorkClient, handoff: OrdinaryHandoff, receipt: str) 
     return client.report(handoff)
 
 
-@pytest.mark.parametrize("scenario", ["journey", "invalid-domain-content", "lost-review-and-custody", "historical"])
+@pytest.mark.parametrize(
+    "scenario", ["journey", "invalid-domain-content", "lost-review-and-custody", "absent-review", "historical"]
+)
 def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, monkeypatch: pytest.MonkeyPatch) -> None:
     invalid_dataset = scenario == "invalid-domain-content"
     root = sqlite_tmp_path
@@ -462,6 +465,21 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, mon
             report.report(report_work)
         assert replacement.calls == replacement.lookups == 0 and store.operation(review_id) == original_review
         report.reviewer = review
+        if scenario == "absent-review":
+            # The producer can now prove the original dispatch has no receipt. Even
+            # authoritative absence does not turn a recovery-only report into a send.
+            review.result = None
+            checks_before = tuple(checks_seen)
+            for lookup_count in (1, 2):
+                assert report.report(report_work) == "review_unknown"
+                op = store.operation(review_id)
+                assert (op.attempts, op.fence, op.retry_proof) == (1, original_review.fence, "absent")
+                assert (review.calls, review.lookups) == (2, lookup_count)
+            assert tuple(checks_seen) == checks_before
+            assert store.find_artifact(review_id, "review-receipt") is None
+            assert store.find_operation(f"acceptance:{report_work.attempt.attempt_id}") is None
+            assert len(store.load("sensor").satisfactions) == 1
+            return
         if scenario == "lost-review-and-custody":
             (custody_root / failed_output.locator).unlink()
             with pytest.raises(IntakeRefused, match="external object or custody unavailable"):
