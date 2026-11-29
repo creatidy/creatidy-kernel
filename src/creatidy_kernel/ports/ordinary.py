@@ -1284,6 +1284,13 @@ class OrdinaryWorkClient:
                 ready = tuple(unit for unit in ready if unit.id == program.attempt(remediation_of).spec.work_unit_id)
                 if not ready:
                     raise IntakeRefused("no ready obligation for exact remediation")
+            elif artifact_profile and work_unit is None:
+                attempted = {
+                    item.spec.work_unit_id for item in program.attempts if item.spec.spec_digest == program.spec.digest
+                }
+                ready = tuple(unit for unit in ready if unit.id not in attempted)
+                if not ready:
+                    raise IntakeRefused("no ready obligation without exact remediation lineage")
             unit_id = ready[0].id
             if artifact_profile:
                 plan = cast(ArtifactPlan, approved.proposal.artifact_plan)
@@ -1421,16 +1428,43 @@ class OrdinaryWorkClient:
         remediation = handoff.attempt.remediation_of
         remediation_data: dict[str, object] | None = None
         if remediation is not None:
-            review_operation_id, findings = remediation_context(self.application.store, remediation)
-            if not findings:
+            store = self.application.store
+            key = f"rejection:{remediation}"
+            raw = store.artifact(key, "rejected-result")
+            result = object_from(raw)
+            review_operation_id, findings = remediation_context(store, remediation)
+            reason = None
+            if self.approved.proposal.artifact_plan is not None:
+                record = store.operation(key)
+                detail = object_from(encode(object_from(record.request_json.encode())["request"]))
+                original = store.load(handoff.attempt.program_id).attempt(remediation).spec
+                subject = object_from(encode(result["subject"]))
+                recovery = self._artifact_recovery_reason(detail)
+                if recovery is not None:
+                    if (
+                        original.work_unit_id != handoff.attempt.work_unit_id
+                        or original.spec_digest != handoff.attempt.spec_digest
+                        or record.effect_key != key
+                        or detail.get("manifest") != "sha256:" + digest(raw)
+                        or subject.get("attempt_digest") != original.digest
+                        or subject.get("spec_digest") != original.spec_digest
+                        or review_operation_id is None
+                    ):
+                        raise IntakeRefused("recovery disposition differs from the original Attempt")
+                    if detail.get("product_review_status") == "absent":
+                        review = store.operation(review_operation_id)
+                        review_request = object_from(encode(object_from(review.request_json.encode())["request"]))
+                        if review.status != "rejected" or review_request.get("subject") != subject:
+                            raise IntakeRefused("review absence differs from the original subject")
+                    reason = recovery
+            if not findings and reason is None:
                 raise IntakeRefused("substantive original remediation findings are unavailable")
             remediation_data = {
                 "attempt": remediation,
-                "rejection": object_from(
-                    self.application.store.artifact(f"rejection:{remediation}", "rejected-result")
-                ),
+                "rejection": result,
                 "review_operation_id": review_operation_id,
                 "findings": findings,
+                **({} if reason is None else {"recovery_reason": reason}),
             }
         return encode(
             {
@@ -1560,6 +1594,15 @@ class OrdinaryWorkClient:
             self._check_work(check_sources=False)
             return reject_pending_candidate(app.store, attempt, app.verification, decision)
         return self._report(handoff, expected_revision=decision.expected_revision, owner_decision=decision)
+
+    @staticmethod
+    def _artifact_recovery_reason(detail: dict[str, object]) -> str | None:
+        status, reason = detail.get("product_review_status"), detail.get("reason")
+        if status == "approved" and reason == "exact reviewed artifact custody lost":
+            return "exact reviewed artifact custody lost"
+        if status == "absent" and reason == "original review delivery authoritatively absent; no automatic resend":
+            return "original review delivery authoritatively absent; no automatic resend"
+        return None
 
     def _recover_artifact_review(self, handoff: OrdinaryHandoff, program: Program) -> str | None:
         """Reconcile the original review before asking live producers for evidence again."""
@@ -1734,6 +1777,11 @@ class OrdinaryWorkClient:
                 return "review_absent"
             if status in {"owner_decision_needed", "comment", "invalid"}:
                 return cast(str, status)
+            if plan is not None and status == "approved" and self._artifact_recovery_reason(request) is not None:
+                remediation_context(
+                    app.store, attempt.attempt_id
+                )  # Verify the retained receipt, not the live producer.
+                return "rejected"
             if status not in {None, "changes_requested"}:
                 raise IntakeRefused("retained rejection has an unsupported review status")
             return "rejected"  # Historical read only; no fresh evidence or authority.

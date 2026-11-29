@@ -632,6 +632,8 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, mon
                 )
                 assert replacement_work.attempt.remediation_of == report_work.attempt.attempt_id
                 assert reopened.find_artifact(review_id, "review-receipt") is None
+                repair.start(replacement_work)
+                assert b"original review delivery authoritatively absent" in repair.context(replacement_work)
                 assert reopened.find_operation(f"acceptance:{report_work.attempt.attempt_id}") is None
                 assert len(reopened.load("sensor").satisfactions) == 1
             assert (review.calls, review.lookups) == (2, 2)
@@ -649,6 +651,15 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, mon
             report.control.release(report_work.claim, evidence="recovered original review; candidate unavailable")
             store.close()
             with SQLiteProgramStore(db, boot_clock=boot_clock) as reopened:
+                historical_report = bind(reopened, "report-first", create=False)
+                rejection_id = f"rejection:{report_work.attempt.attempt_id}"
+                recorded = (reopened.operation(rejection_id), reopened.operation(review_id))
+                assert historical_report.report(report_work) == "rejected"
+                assert (reopened.operation(rejection_id), reopened.operation(review_id)) == recorded
+                if scenario == "lost-approval-and-custody":
+                    independent = bind(reopened, "independent-after-rejection")
+                    chosen = independent.request("independent-after-rejection", lease_seconds=20)
+                    assert chosen.attempt.work_unit_id == "unrelated"
                 repair = bind(reopened, "report-after-loss")
                 retry = repair.request(
                     "after-loss", work_unit="report", lease_seconds=20, remediation_of=report_work.attempt.attempt_id
@@ -660,6 +671,7 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, mon
                     assert review.result.findings[0].reason.encode() in repair.context(retry)
                 else:
                     assert review.result.verdict is ProductReviewVerdict.APPROVE
+                    assert b"exact reviewed artifact custody lost" in repair.context(retry)
                 assert len(reopened.load("sensor").satisfactions) == 1
             assert (review.calls, review.lookups) == (2, 1) and tuple(checks_seen) == checks_before
             return
