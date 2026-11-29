@@ -67,6 +67,7 @@ class Review:
         self.lookups = 0
         self.unknown = False
         self.reject_first_report = True
+        self.escalate = False
         self.before_reply: Callable[[], None] = lambda: None
         self.result: ProductReviewReceipt | None = None
 
@@ -81,12 +82,19 @@ class Review:
             request.subject,
             "cold-reviewer",
             f"cold-{self.calls}",
-            ProductReviewVerdict.REQUEST_CHANGES if changes else ProductReviewVerdict.APPROVE,
+            ProductReviewVerdict.OWNER_DECISION_NEEDED
+            if self.escalate
+            else ProductReviewVerdict.REQUEST_CHANGES
+            if changes
+            else ProductReviewVerdict.APPROVE,
             (Finding("report-format", "report-format", request.subject, "Use the approved report format"),)
             if changes
             else (),
             self.clock(),
             self.authority_deadline,
+            owner_decision_reference="fixture-escalation" if self.escalate else None,
+            owner_decision_reason="Synthetic scope choice" if self.escalate else None,
+            owner_decision_options=("Retain current scope", "Withdraw candidate") if self.escalate else (),
         )
         if self.unknown:
             raise TimeoutError("synthetic lost reply")
@@ -153,6 +161,8 @@ def _settle(client: OrdinaryWorkClient, handoff: OrdinaryHandoff, receipt: str) 
         "changed-producers",
         "changed-root",
         "interrupted-rejection",
+        "interrupted-owner-escalation",
+        "order-only-predecessor",
         "interrupted-technical-rejection",
     ],
 )
@@ -212,7 +222,14 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, mon
     plan = ArtifactPlan(
         (
             ArtifactStage("dataset", "Aggregate pinned readings", (), ("readings", "settings"), ("dataset",), True),
-            ArtifactStage("report", "Summarize the accepted dataset", ("dataset",), ("dataset",), ("report",), True),
+            ArtifactStage(
+                "report",
+                "Summarize the accepted dataset",
+                ("dataset",),
+                () if scenario == "order-only-predecessor" else ("dataset",),
+                ("report",),
+                True,
+            ),
             ArtifactStage(
                 "image",
                 "Render the accepted report",
@@ -482,6 +499,14 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, mon
         with pytest.raises(IntakeRefused):
             client.decide_artifact(OWNER, dataset_work, replace(vote, accept=False))
         client.control.release(dataset_work.claim, evidence="accepted dataset workspace settled")
+        if scenario == "order-only-predecessor":
+            withdrawn_locators.add(dataset.locator)
+            successor = bind(store, "order-only")
+            with pytest.raises(IntakeRefused, match="outside authorized custody"):
+                successor.request("order-only", work_unit="report", lease_seconds=20)
+            assert successor.request("independent", lease_seconds=20).attempt.work_unit_id == "unrelated"
+            assert len(store.load("sensor").satisfactions) == 1
+            return
 
         if unreviewed_loss:
             note = bind(store, "lost-note")
@@ -672,7 +697,11 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, mon
                 assert len(reopened.load("sensor").satisfactions) == 1
             assert review.calls == 2
             return
-        if scenario == "interrupted-rejection" or technical:
+        escalation = scenario == "interrupted-owner-escalation"
+        if escalation:
+            review.reject_first_report = False
+            review.escalate = True
+        if scenario == "interrupted-rejection" or technical or escalation:
             finalize = store.finalize_artifact
 
             def interrupt(op: str, name: str, data: bytes) -> str:
@@ -694,11 +723,21 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, mon
             (custody_root / failed_output.locator).unlink()
             with SQLiteProgramStore(db, boot_clock=boot_clock) as reopened:
                 recovered = bind(reopened, "report-first", create=False)
-                assert recovered.report(report_work) == "rejected"
+                assert recovered.report(report_work) == ("owner_decision_needed" if escalation else "rejected")
                 assert reopened.operation(rejection_id) == original_intent
                 assert reopened.artifact(rejection_id, "rejected-result") == original_result
                 recovered.control.release(report_work.claim, evidence="recovered rejection settled")
                 retry = bind(reopened, "after-interruption")
+                if escalation:
+                    with pytest.raises(IntakeRefused, match="does not authorize automatic remediation"):
+                        retry.request(
+                            "after-interruption",
+                            work_unit="report",
+                            lease_seconds=20,
+                            remediation_of=report_work.attempt.attempt_id,
+                        )
+                    assert (review.calls, review.lookups) == (2, 0)
+                    return
                 work = retry.request(
                     "after-interruption",
                     work_unit="report",

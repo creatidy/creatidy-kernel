@@ -1661,7 +1661,14 @@ class OrdinaryWorkClient:
         if status is ProductReviewStatus.UNKNOWN:
             return "review_unknown"
         if (
-            status is ProductReviewStatus.APPROVED
+            status is not None
+            and status
+            in {
+                ProductReviewStatus.APPROVED,
+                ProductReviewStatus.OWNER_DECISION_NEEDED,
+                ProductReviewStatus.COMMENT,
+                ProductReviewStatus.INVALID,
+            }
             and payload is not None
             and payload.get("reason") == "verification failed; bounded run paused"
         ):
@@ -1670,10 +1677,11 @@ class OrdinaryWorkClient:
                 or prior.effect_key != rejection
                 or operation is None
                 or payload.get("review_operation_id") != operation.operation_id
+                or payload.get("product_review_status") != status
             ):
                 raise IntakeRefused("retained rejection differs from the original review")
             self._finish_retained_artifact_rejection(handoff, program, request, payload.get("manifest"))
-            return "rejected"
+            return "rejected" if status is ProductReviewStatus.APPROVED else status.value
         custody_lost = status in {None, ProductReviewStatus.APPROVED} and (
             (payload is not None and self._artifact_recovery_reason(payload) is not None)
             or (

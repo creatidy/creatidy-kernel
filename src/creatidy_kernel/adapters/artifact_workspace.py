@@ -203,36 +203,44 @@ class OrdinaryArtifactWorkspace:
     def _read_predecessors(self, attempt: AttemptSpec, retain_name: str | None) -> bytes | None:
         if attempt.workspace_reference != self.reference:
             raise IntakeRefused("Attempt descriptor workspace differs")
-        data = None
-        for item in attempt.effective_inputs:
-            if item.source_kind == "predecessor":
-                retain = item.name == retain_name
-                observed = self._read_input(attempt, item.name, retain=retain)
-                if retain:
-                    data = observed
-        return data
-
-    def _read_input(self, attempt: AttemptSpec, name: str, *, retain: bool) -> bytes:
         program = self._store.load(attempt.program_id)
         if (
             program.spec.digest != attempt.spec_digest
             or program.resolved_inputs(attempt.work_unit_id) != attempt.effective_inputs
         ):
             raise IntakeRefused("current exact predecessor inputs required")
-        used = next((item for item in attempt.effective_inputs if item.name == name), None)
-        if used is None or used.source_kind != "predecessor" or not used.reference.startswith(EXTERNAL_REFERENCE):
-            raise IntakeRefused("no authorized external predecessor for this named input")
-        fact = next((item for item in program.satisfactions if item.reference_id == used.satisfaction_id), None)
-        if fact is None or fact.work_unit_id != used.source_work_unit_id or used.output_name != name:
-            raise IntakeRefused("accepted artifact provenance unavailable")
-        operation = self._store.operation(f"acceptance:{fact.source_attempt_id}")
+        data = None
+        checked: set[str] = set()
+        for item in attempt.effective_inputs:
+            if item.source_kind == "predecessor":
+                fact = next((fact for fact in program.satisfactions if fact.reference_id == item.satisfaction_id), None)
+                if fact is None or fact.work_unit_id != item.source_work_unit_id or item.output_name != item.name:
+                    raise IntakeRefused("accepted artifact provenance unavailable")
+                retain = item.name == retain_name
+                observed = self._read_accepted_output(fact.source_attempt_id, item.name, item.reference, retain=retain)
+                checked.add(fact.work_unit_id)
+                if retain:
+                    data = observed
+        for predecessor in program.spec.work_unit(attempt.work_unit_id).dependencies:
+            if predecessor in checked:
+                continue
+            selected = program.state(predecessor).satisfaction_id
+            fact = next((fact for fact in program.satisfactions if fact.reference_id == selected), None)
+            if fact is None or fact.work_unit_id != predecessor or not fact.output_bindings:
+                raise IntakeRefused("accepted artifact provenance unavailable")
+            for output in fact.output_bindings:
+                self._read_accepted_output(fact.source_attempt_id, output.name, output.reference, retain=False)
+        return data
+
+    def _read_accepted_output(self, source_attempt_id: str, name: str, reference: str, *, retain: bool) -> bytes:
+        operation = self._store.operation(f"acceptance:{source_attempt_id}")
         acceptance = cast(dict[str, object], object_from(operation.request_json.encode())["request"])
-        manifest = self._store.artifact(f"runtime:{fact.source_attempt_id}", "external-custody-manifest")
+        manifest = self._store.artifact(f"runtime:{source_attempt_id}", "external-custody-manifest")
         row = cast(dict[str, dict[str, object]], object_from(manifest)["outputs"]).get(name)
         if (
             row is None
             or acceptance.get("custody_manifest") != digest(manifest)
-            or used.reference != EXTERNAL_REFERENCE + digest(encode(row))
+            or reference != EXTERNAL_REFERENCE + digest(encode(row))
         ):
             raise IntakeRefused("predecessor descriptor differs from exact acceptance")
         receipt, data = self._custody.read(ExternalArtifact.parse(row["descriptor"]), retain=retain)
