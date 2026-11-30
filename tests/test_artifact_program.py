@@ -162,6 +162,7 @@ def _settle(client: OrdinaryWorkClient, handoff: OrdinaryHandoff, receipt: str) 
         "unreviewed-before-check-dispatch",
         "unreviewed-wrong-output",
         "expired-during-review",
+        "expired-during-acceptance-preflight",
         "absent-review",
         "amended-review-recovery",
         "amended-undispatched-review",
@@ -518,6 +519,8 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, mon
             return
         if scenario == "owner-pending-report-after-expiry":
             evidence_until = now + 1
+        if scenario == "expired-during-acceptance-preflight":
+            evidence_until = now + 1
         assert _settle(client, dataset_work, "fixture-dataset-settled") == "awaiting_owner_acceptance"
         assert not store.load("sensor").satisfactions
         for blocked in ("dataset", "report"):
@@ -532,6 +535,32 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, mon
 
     with SQLiteProgramStore(db, boot_clock=boot_clock) as store:
         client = bind(store, "make-dataset", create=False)
+        if scenario == "expired-during-acceptance-preflight":
+            admit = store.admit_with_intent
+            capture = store._capture_workspace_footprint  # pyright: ignore[reportPrivateUsage] - inject at the store clock cut.
+
+            def advance_during_capture(reference: str):
+                nonlocal now
+                result = capture(reference)
+                now = max(now, evidence_until + 1)
+                return result
+
+            def admit_after_expiry(*args: Any, **kwargs: Any):
+                with monkeypatch.context() as fault:
+                    fault.setattr(store, "_capture_workspace_footprint", advance_during_capture)
+                    return admit(*args, **kwargs)
+
+            with monkeypatch.context() as fault:
+                fault.setattr(store, "admit_with_intent", admit_after_expiry)
+                with pytest.raises(ValueError, match="expired during acceptance preflight"):
+                    client.decide_artifact(OWNER, dataset_work, vote)
+            assert evidence_until < now < min(dataset_work.claim.expires_at, deadline)
+            assert store.find_operation(f"acceptance:{dataset_work.attempt.attempt_id}") is None
+            assert not store.load("sensor").satisfactions
+            assert client.pending_artifact(dataset_work)
+            with pytest.raises(IntakeRefused, match="no ready obligation"):
+                client.request("stale-evidence-report", work_unit="report", lease_seconds=20)
+            return
         if scenario == "owner-pending-report-after-expiry":
             pending = client.pending_artifact(dataset_work)
             authenticated: list[bool] = []

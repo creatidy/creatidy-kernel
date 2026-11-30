@@ -433,13 +433,21 @@ class SQLiteProgramStore:
         operation_id: str,
         effect_key: str,
         request: dict[str, object],
+        *,
+        evidence_fresh_until: int | None = None,
     ) -> Program:
         """Atomically admit a K1 decision and its K2B logical effect/outbox."""
         self._validate_command_key(operation_id)
         self._validate_command_key(effect_key)
         if type(request) is not dict:
             raise TypeError("request must be a JSON object")
-        return self._admit(program_id, command_key, command, intent=(operation_id, effect_key, request))
+        return self._admit(
+            program_id,
+            command_key,
+            command,
+            intent=(operation_id, effect_key, request),
+            evidence_fresh_until=evidence_fresh_until,
+        )
 
     def _admit(
         self,
@@ -447,6 +455,8 @@ class SQLiteProgramStore:
         command_key: str,
         command: DomainCommandType,
         intent: tuple[str, str, dict[str, object]] | None,
+        *,
+        evidence_fresh_until: int | None = None,
     ) -> Program:
         self._assert_writer_thread()
         references: tuple[str | None, ...] | None = None
@@ -467,7 +477,9 @@ class SQLiteProgramStore:
             ):
                 subjects = (self._attempt_work_claim(program_id, attempt_id),)
         with self._gate, self._workspace_cut(references, subjects=subjects) as readings, self._transaction(readings):
-            return self._admit_decision(program_id, command_key, command, intent)
+            return self._admit_decision(
+                program_id, command_key, command, intent, evidence_fresh_until=evidence_fresh_until
+            )
 
     def _admit_decision(
         self,
@@ -478,6 +490,7 @@ class SQLiteProgramStore:
         *,
         retained_bytes: int = 0,
         rejected_claim: WorkClaim | None = None,
+        evidence_fresh_until: int | None = None,
     ) -> Program:
         self._assert_writer_thread()
         self._validate_program_id(program_id)
@@ -498,6 +511,8 @@ class SQLiteProgramStore:
             return duplicate
         current = self._load_head(program_id)
         self._check_ownership_command(program_id, command, rejected_claim=rejected_claim)
+        if evidence_fresh_until is not None and self.work_decision_time(program_id) > evidence_fresh_until:
+            raise BudgetRefused("required verification evidence expired during acceptance preflight")
         next_program = current.apply(command)
         if isinstance(command, SatisfyWorkUnit) and self._work_binding(program_id) is not None:
             self.check_work_authority(program_id)

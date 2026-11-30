@@ -1089,6 +1089,11 @@ def receive_candidate(
         f"acceptance:{attempt_id}",
         effect_key,
         acceptance,
+        **(
+            {"evidence_fresh_until": min((item.fresh_until for item in result.evidence), default=None)}
+            if external
+            else {}
+        ),
     )
     store.record_work_completion(operation_id, reference)
     return "accepted"

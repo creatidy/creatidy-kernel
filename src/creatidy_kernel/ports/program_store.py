@@ -75,6 +75,8 @@ class ApplicationStore(ProgramStore, Protocol):
         operation_id: str,
         effect_key: str,
         request: dict[str, object],
+        *,
+        evidence_fresh_until: int | None = None,
     ) -> Program: ...
     def record_transport(self, operation_id: str, fence: int, succeeded: bool) -> None: ...
     def observe(
