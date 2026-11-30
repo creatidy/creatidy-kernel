@@ -42,7 +42,13 @@ class LocalArtifactCustody:
     """A host-authorized root. No writes, alias lookup, retention or publication API."""
 
     def __init__(
-        self, root: Path, key: str, authorize: Callable[[ExternalArtifact], bool], *, digest_prefixes: tuple[str, ...]
+        self,
+        root: Path,
+        key: str,
+        authorize: Callable[[ExternalArtifact], bool],
+        *,
+        digest_prefixes: tuple[str, ...],
+        root_identity: tuple[int, int] | None = None,
     ) -> None:
         if not TOKEN.fullmatch(key) or not root.is_absolute() or root == Path("/"):
             raise ValueError("explicit local artifact custody required")
@@ -57,7 +63,18 @@ class LocalArtifactCustody:
         self._digest_prefixes = tuple(
             prefix for i, prefix in enumerate(prefixes) if not any(prefix.startswith(p) for p in prefixes[:i])
         )
-        self._identity = self._root_identity()
+        if root_identity is not None and (
+            type(root_identity) is not tuple
+            or len(root_identity) != 2
+            or any(type(part) is not int or part < 0 for part in root_identity)
+        ):
+            raise ValueError("invalid original custody root identity")
+        self._identity = self._root_identity() if root_identity is None else root_identity
+
+    @property
+    def root_identity(self) -> tuple[int, int]:
+        """Original device/inode for host configuration; not a live custody witness."""
+        return self._identity
 
     def _root_identity(self) -> tuple[int, int]:
         fd = open_owned_directory(self.root)
@@ -290,18 +307,24 @@ class OrdinaryArtifactWorkspace:
         snapshot = self._store.artifact(claim.operation_id, "ownership-candidate")
         if claim.attempt != attempt:
             raise IntakeRefused("external submission differs from authenticated producing Attempt")
-        return self._submission_outputs(attempt, snapshot), digest(snapshot)
+        return self._submission_outputs(attempt, snapshot, retained=True), digest(snapshot)
 
     def validate_submission(self, attempt: AttemptSpec, snapshot: bytes) -> None:
         self._submission_outputs(attempt, snapshot)
 
-    def _submission_outputs(self, attempt: AttemptSpec, snapshot: bytes) -> dict[str, ExternalArtifact]:
+    def _submission_outputs(
+        self, attempt: AttemptSpec, snapshot: bytes, *, retained: bool = False
+    ) -> dict[str, ExternalArtifact]:
         submission = self._owned.submission(snapshot)
         if submission is None or submission[0] != attempt.digest:
             raise IntakeRefused("external submission differs from authenticated producing Attempt")
         outputs = submission[1]
-        unit = self._store.load(attempt.program_id).spec.work_unit(attempt.work_unit_id)
-        if frozenset(outputs) != unit.outputs or sum(item.size for item in outputs.values()) > MAX_OBJECT_BYTES:
+        if (
+            not retained
+            and frozenset(outputs) != self._store.load(attempt.program_id).spec.work_unit(attempt.work_unit_id).outputs
+        ):
+            raise IntakeRefused("exact declared named outputs and bounded collection required")
+        if sum(item.size for item in outputs.values()) > MAX_OBJECT_BYTES:
             raise IntakeRefused("exact declared named outputs and bounded collection required")
         return outputs
 

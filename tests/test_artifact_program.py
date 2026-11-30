@@ -162,6 +162,8 @@ def _settle(client: OrdinaryWorkClient, handoff: OrdinaryHandoff, receipt: str) 
         "expired-during-review",
         "absent-review",
         "amended-review-recovery",
+        "amended-undispatched-review",
+        "cold-custody-review-recovery",
         "historical",
         "unapproved-checker",
         "changed-producers",
@@ -335,9 +337,10 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, mon
         create: bool = True,
         owner_policy: OwnerPolicy = policy,
         source_producer: Knowledge | None = None,
+        custody_override: LocalArtifactCustody | None = None,
     ) -> tuple[OrdinaryProgram, OrdinaryArtifactWorkspace, WorkOwnership, WorkOwnership]:
         owned = DescriptorWorkspace(workspaces, name, create=create)
-        workspace = OrdinaryArtifactWorkspace(store, owned, custody, deadline, "schema-v1", verify)
+        workspace = OrdinaryArtifactWorkspace(store, owned, custody_override or custody, deadline, "schema-v1", verify)
         app = OrdinaryProgram(
             store,
             None,
@@ -911,7 +914,7 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, mon
             return
 
         report = bind(store, "report-first")
-        if scenario in {"lost-approval-and-custody", "approved-integrity-mismatch"}:
+        if scenario in {"lost-approval-and-custody", "approved-integrity-mismatch", "cold-custody-review-recovery"}:
             review.reject_first_report = False
         before_request = store.history("sensor")
         before_revision = store.load("sensor").revision
@@ -1111,6 +1114,33 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, mon
             assert (review.calls, review.lookups) == (1 if technical else 2, 0)
             assert tuple(checks_seen) == original_checks
             return
+        if scenario == "amended-undispatched-review":
+            dispatch = store.claim_owned_operation
+
+            def interrupt_undispatched(claim: Any, operation: str, subject: str, lease: int) -> int:
+                if operation.startswith("product-review:"):
+                    raise RuntimeError("synthetic pre-dispatch interruption")
+                return dispatch(claim, operation, subject, lease)
+
+            with monkeypatch.context() as fault:
+                fault.setattr(store, "claim_owned_operation", interrupt_undispatched)
+                with pytest.raises(RuntimeError, match="pre-dispatch interruption"):
+                    _settle(report, report_work, "report-first-settled")
+            proposal = report.application.propose_artifacts("sensor", "Amended sensor objective", plan)
+            report.application.approve(proposal, decision_id="review-amendment", expires_at=deadline)
+            store.close()
+            with SQLiteProgramStore(db, boot_clock=boot_clock) as reopened:
+                app, workspace, worker, control = setup(reopened, "report-first", create=False)
+                original = app.client(
+                    app.recover("fixture-go", reconcile_only=True), WORKER, workspace, worker, control, review
+                )
+                assert original.report(report_work) == "superseded"
+                assert reopened.find_operation(f"rejection:{report_work.attempt.attempt_id}") is None
+                control.release(report_work.claim, evidence="exact review never dispatched")
+                unrelated = bind(reopened, "after-amendment-review", approval="review-amendment")
+                assert unrelated.request("after-amendment-review", work_unit="unrelated", lease_seconds=20)
+                assert review.calls == 1
+            return
         review.unknown = True
         assert _settle(report, report_work, "report-first-settled") == "review_unknown"
         assert report.report(report_work) == "review_unknown" and review.calls == 2
@@ -1126,6 +1156,26 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, mon
             proposal = report.application.propose_artifacts("sensor", "Amended sensor objective", plan)
             report.application.approve(proposal, decision_id="review-amendment", expires_at=deadline)
 
+    if scenario == "cold-custody-review-recovery":
+        identity = custody.root_identity
+        displaced = custody_root.with_name("custody-unavailable")
+        custody_root.rename(displaced)
+        with SQLiteProgramStore(db, boot_clock=boot_clock) as reopened:
+            cold = LocalArtifactCustody(
+                custody_root, custody.key, lambda _: True, digest_prefixes=("",), root_identity=identity
+            )
+            app, workspace, worker, control = setup(reopened, "report-first", create=False, custody_override=cold)
+            original = app.client(app.recover("fixture-go"), WORKER, workspace, worker, control, review)
+            review.unknown = False
+            now += 61
+            assert original.report(report_work) == "review_settled"
+            assert reopened.find_operation(f"acceptance:{report_work.attempt.attempt_id}") is None
+            assert reopened.find_operation(f"rejection:{report_work.attempt.attempt_id}") is None
+            assert reopened.operation(review_id).attempts == 1 and review.calls == 2
+            control.release(report_work.claim, evidence="original review receipt after cold restart")
+            with pytest.raises(IntakeRefused, match="custody unavailable"):
+                cold.read(failed_output)
+        return
     if scenario == "amended-review-recovery":
         with SQLiteProgramStore(db, boot_clock=boot_clock) as reopened:
             app, workspace, worker, control = setup(reopened, "report-first", create=False)

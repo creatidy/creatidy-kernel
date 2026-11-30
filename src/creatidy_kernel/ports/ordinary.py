@@ -1625,6 +1625,7 @@ class OrdinaryWorkClient:
     def _recover_artifact_review(self, handoff: OrdinaryHandoff, program: Program) -> str | None:
         """Reconcile the original review before asking live producers for evidence again."""
         app, attempt = self.application, handoff.attempt
+        superseded = program.spec.digest != attempt.spec_digest
         if getattr(self.workspace, "artifact_binding", None) != app.artifact_binding:
             raise IntakeRefused("configured artifact custody differs from approved scope")
         retained = cast(ArtifactWorkspace, self.workspace).retained_candidate(attempt, handoff.claim)
@@ -1656,12 +1657,16 @@ class OrdinaryWorkClient:
         status = None if recovered is None else recovered.status
         if status is ProductReviewStatus.UNKNOWN:
             return "review_unknown"
-        if not BudgetedChecks.settle_retained(app.store, attempt.attempt_id, request.subject, app.verification.checks):
+        if not BudgetedChecks.settle_retained(
+            app.store, attempt.attempt_id, request.subject, app.verification.checks, retire_undispatched=superseded
+        ):
             return "verification_unknown"
-        if program.spec.digest != attempt.spec_digest:
-            if recovered is None:
-                raise IntakeRefused("superseded artifact approval has no dispatched review to reconcile")
-            return "review_settled"
+        if superseded:
+            if operation is not None and operation.status == "intent" and not operation.attempts:
+                app.store.record_work_settlement(
+                    operation.operation_id, "exact-review-never-dispatched", expected_fence=0
+                )
+            return "review_settled" if recovered is not None else "superseded"
         try:
             self._check_work(check_sources=False)
         except ValueError:
@@ -1689,10 +1694,15 @@ class OrdinaryWorkClient:
                 raise IntakeRefused("retained verification differs from the rejected subject")
             app.store.commit_artifact_rejection(handoff.claim, program.revision, rejection, payload, data)
             return self._rejection_status(status)
-        custody_lost = status in {None, ProductReviewStatus.APPROVED} and (
-            program.attempt(attempt.attempt_id).status.value in {"executing", "finished"}
-            and cast(ArtifactWorkspace, self.workspace).retained_output_lost(attempt, handoff.claim)
-        )
+        try:
+            custody_lost = status in {None, ProductReviewStatus.APPROVED} and (
+                program.attempt(attempt.attempt_id).status.value in {"executing", "finished"}
+                and cast(ArtifactWorkspace, self.workspace).retained_output_lost(attempt, handoff.claim)
+            )
+        except IntakeRefused:
+            if recovered is not None:
+                return "review_settled"  # No candidate disposition from unavailable custody.
+            raise
         claim_elapsed = False
         if not custody_lost and status in {None, ProductReviewStatus.APPROVED} and prior is None:
             try:
