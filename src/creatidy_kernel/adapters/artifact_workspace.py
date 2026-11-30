@@ -34,6 +34,10 @@ class _ArtifactIntegrityMismatch(IntakeRefused):
     """An observed byte count or digest contradicts the exact descriptor."""
 
 
+class _ArtifactAbsent(IntakeRefused):
+    """The exact leaf is absent under the bound, available custody directory."""
+
+
 class LocalArtifactCustody:
     """A host-authorized root. No writes, alias lookup, retention or publication API."""
 
@@ -79,7 +83,22 @@ class LocalArtifactCustody:
             try:
                 if os.fstat(objects).st_dev != info.st_dev:
                     raise IntakeRefused("external object directory crosses custody device")
-                return os.open(artifact.sha256, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=objects)
+                try:
+                    return os.open(artifact.sha256, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=objects)
+                except FileNotFoundError as error:
+                    # Do not promote absence from a detached directory to exact leaf absence.
+                    present_root = open_owned_directory(self.root)
+                    try:
+                        current = os.stat("sha256", dir_fd=present_root, follow_symlinks=False)
+                        if not os.path.samestat(os.fstat(present_root), info) or not os.path.samestat(
+                            current, os.fstat(objects)
+                        ):
+                            raise IntakeRefused("external object or custody unavailable") from error
+                    finally:
+                        os.close(present_root)
+                    if self._authorize(artifact) is not True:
+                        raise IntakeRefused("external artifact read rights were withdrawn") from error
+                    raise _ArtifactAbsent("external object or custody unavailable: exact object absent") from error
             finally:
                 os.close(objects)
         finally:
@@ -351,12 +370,8 @@ class OrdinaryArtifactWorkspace:
         for name, item in outputs.items():
             try:
                 receipt, _ = self._custody.read(item)
-            except _ArtifactIntegrityMismatch:
+            except (_ArtifactIntegrityMismatch, _ArtifactAbsent):
                 return True
-            except IntakeRefused as error:
-                if isinstance(error.__cause__, FileNotFoundError):
-                    return True
-                raise
             if rows is not None and receipt.payload != rows[name]:
                 return True
         return False
@@ -400,10 +415,8 @@ class _ExternalChecks:
             return None
         try:
             data = self.read(retain=name != "artifact_integrity")
-        except IntakeRefused as error:
-            if isinstance(error, _ArtifactIntegrityMismatch) or isinstance(error.__cause__, FileNotFoundError):
-                return None  # Definitive local check failure, not an unknown effect.
-            raise
+        except (_ArtifactIntegrityMismatch, _ArtifactAbsent):
+            return None  # Confirmed invalidity, not an unavailable custody path.
         if name == "artifact_integrity":
             now = self.store.work_decision_time(self.attempt.program_id)
             return Evidence(

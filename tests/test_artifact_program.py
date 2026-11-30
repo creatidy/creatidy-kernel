@@ -154,6 +154,9 @@ def _settle(client: OrdinaryWorkClient, handoff: OrdinaryHandoff, receipt: str) 
         "unreviewed-first-collection-loss",
         "unreviewed-verification-loss",
         "unreviewed-check-settlement-loss",
+        "unreviewed-missing-check-result",
+        "unreviewed-root-outage",
+        "unreviewed-directory-outage",
         "unreviewed-before-check-dispatch",
         "unreviewed-wrong-output",
         "expired-during-review",
@@ -266,6 +269,7 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, mon
         "lost-rejection-after-claim-expiry",
         "before-review-dispatch",
         "unreviewed-before-check-dispatch",
+        "unreviewed-missing-check-result",
     }
     work = WorkBudgetPolicy(tuple((kind, 16) for kind in WorkKind), 1 if single_slot else 8, 4_000_000)
     policy = OwnerPolicy(
@@ -473,14 +477,16 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, mon
         if invalid_dataset:
             if scenario == "interrupted-technical-completion":
                 with monkeypatch.context() as fault:
-                    fault.setattr(store, "record_work_completion", interrupt_completion)
+                    fault.setattr(store, "_record_work_completion", interrupt_completion)
                     with pytest.raises(RuntimeError, match="synthetic interruption"):
                         _settle(client, dataset_work, "invalid-dataset-settled")
                 key = f"rejection:{dataset_work.attempt.attempt_id}"
-                retained = store.artifact(key, "rejected-result")
+                assert store.find_operation(key) is None
                 store.close()
                 with SQLiteProgramStore(db, boot_clock=boot_clock) as reopened:
                     restored = bind(reopened, "make-dataset", create=False)
+                    assert restored.report(dataset_work) == "rejected"
+                    retained = reopened.artifact(key, "rejected-result")
                     assert restored.report(dataset_work) == "rejected"
                     assert reopened.artifact(key, "rejected-result") == retained
                     release_and_admit(reopened, restored, dataset_work)
@@ -519,6 +525,24 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, mon
         client = bind(store, "make-dataset", create=False)
         if scenario == "owner-pending-report-after-expiry":
             pending = client.pending_artifact(dataset_work)
+            authenticated: list[bool] = []
+            authenticate = client.worker.authenticate_report
+            read = store.find_artifact
+
+            def authenticated_report(*args: Any) -> None:
+                authenticate(*args)
+                authenticated.append(True)
+
+            def guarded_read(operation: str, name: str) -> bytes | None:
+                if operation == dataset_work.claim.operation_id and name == "pending-owner-candidate":
+                    assert authenticated, "retained report read preceded caller authentication"
+                return read(operation, name)
+
+            with monkeypatch.context() as observe:
+                observe.setattr(client.worker, "authenticate_report", authenticated_report)
+                observe.setattr(store, "find_artifact", guarded_read)
+                assert client.report(dataset_work) == "awaiting_owner_acceptance"
+            assert authenticated == [True]
             assert client.report(dataset_work) == "awaiting_owner_acceptance"
             assert client.report(dataset_work) == "awaiting_owner_acceptance"
             assert client.pending_artifact(dataset_work) == pending
@@ -551,13 +575,13 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, mon
                 if accepting:
                     fault.setattr(store, "record_work_completion", interrupt_completion)
                 else:
-                    reject = store.reject_owner_candidate
+                    reject = store.commit_artifact_rejection
 
                     def reject_then_interrupt(*args: Any, **kwargs: Any) -> None:
                         reject(*args, **kwargs)
                         raise RuntimeError("synthetic interruption after atomic rejection commit")
 
-                    fault.setattr(store, "reject_owner_candidate", reject_then_interrupt)
+                    fault.setattr(store, "commit_artifact_rejection", reject_then_interrupt)
                 with pytest.raises(RuntimeError, match="synthetic interruption"):
                     client.decide_artifact(OWNER, dataset_work, vote)
             retained = store.operation(key)
@@ -636,6 +660,77 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, mon
             path = custody_root / output.locator
             note_workspace = cast(OrdinaryArtifactWorkspace, note.workspace)
             recheck = note_workspace.recheck_collection
+            if scenario in {"unreviewed-root-outage", "unreviewed-directory-outage"}:
+                collect = note_workspace.collect
+
+                def interrupt_collection(attempt: AttemptSpec, claim: Any) -> Any:
+                    collect(attempt, claim)
+                    raise RuntimeError("synthetic collection interruption")
+
+                with monkeypatch.context() as fault:
+                    fault.setattr(note_workspace, "collect", interrupt_collection)
+                    with pytest.raises(RuntimeError, match="collection interruption"):
+                        _settle(note, work, "note-submission-settled")
+                directory = custody_root if scenario == "unreviewed-root-outage" else custody_root / "sha256"
+                displaced = directory.with_name(directory.name + "-unavailable")
+                directory.rename(displaced)
+                store.close()
+                with SQLiteProgramStore(db, boot_clock=boot_clock) as reopened:
+                    restored = bind(reopened, "lost-note", create=False)
+                    try:
+                        with pytest.raises(IntakeRefused, match="custody unavailable"):
+                            restored.report(work)
+                        assert reopened.find_operation(f"rejection:{work.attempt.attempt_id}") is None
+                    finally:
+                        displaced.rename(directory)
+                    assert restored.report(work) == "accepted"
+                return
+            if scenario == "unreviewed-missing-check-result":
+                finalize = store.finalize_artifact
+                before_count = len(checks_seen)
+
+                def interrupt_result(operation: str, name: str, data: bytes) -> str:
+                    if operation.startswith("verification:") and name == "result" and len(checks_seen) > before_count:
+                        raise RuntimeError("synthetic lost check result")
+                    return finalize(operation, name, data)
+
+                with monkeypatch.context() as fault:
+                    fault.setattr(store, "finalize_artifact", interrupt_result)
+                    with pytest.raises(RuntimeError, match="lost check result"):
+                        _settle(note, work, "note-submission-settled")
+                store.close()
+                with SQLiteProgramStore(db, boot_clock=boot_clock) as reopened:
+                    restored = bind(reopened, "lost-note", create=False)
+                    (operation,) = [
+                        op
+                        for op in reopened.operations(f"verification:{work.attempt.attempt_id}:")
+                        if op.status == "dispatched"
+                    ]
+                    assert restored.report(work) == "verification_unknown"
+                    now += 101
+                    assert restored.report(work) == "verification_unknown"
+                    assert reopened.find_operation(f"rejection:{work.attempt.attempt_id}") is None
+                    with pytest.raises(OwnershipConflict, match="unreconciled effect"):
+                        restored.control.release(work.claim, evidence="no exact witness")
+                    other = bind(reopened, "other")
+                    with pytest.raises(ValueError, match="capacity"):
+                        other.request("no-active-slot", work_unit="report", lease_seconds=20)
+                    with pytest.raises(OwnershipConflict, match="delivery fence"):
+                        reopened.record_work_settlement(
+                            operation.operation_id, "wrong fence", expected_fence=operation.fence + 1
+                        )
+                    reopened.record_work_settlement(
+                        operation.operation_id, "synthetic exact trusted settlement", expected_fence=operation.fence
+                    )
+                    assert restored.report(work) == "rejected"
+                    restored.control.release(work.claim, evidence="exact trusted settlement")
+                    assert (
+                        other.request("available-slot", work_unit="report", lease_seconds=20).attempt.work_unit_id
+                        == "report"
+                    )
+                    assert reopened.operation(operation.operation_id) == operation
+                    assert len(checks_seen) == before_count + 1
+                return
             if scenario == "unreviewed-before-check-dispatch":
                 dispatch = store.claim_owned_operation
 
@@ -962,18 +1057,25 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, mon
             review.reject_first_report = False
             review.escalate = True
         if scenario == "interrupted-rejection" or technical or escalation:
-            finalize = store.finalize_artifact
+            commit = store.commit_artifact_rejection
+            interrupted: list[tuple[str, dict[str, object]]] = []
 
-            def interrupt(op: str, name: str, data: bytes) -> str:
-                if name == "rejected-result":
-                    raise RuntimeError("synthetic interruption")
-                return finalize(op, name, data)
+            def interrupt(claim: Any, revision: int, effect: str, request: dict[str, object], data: bytes) -> None:
+                interrupted.append((effect, request))
+                with monkeypatch.context() as fault:
+                    fault.setattr(store, "_record_work_completion", interrupt_completion)
+                    commit(claim, revision, effect, request, data)
 
             with monkeypatch.context() as fault:
-                fault.setattr(store, "finalize_artifact", interrupt)
+                fault.setattr(store, "commit_artifact_rejection", interrupt)
                 with pytest.raises(RuntimeError, match="synthetic interruption"):
                     _settle(report, report_work, "report-first-settled")
             rejection_id = f"rejection:{report_work.attempt.attempt_id}"
+            assert store.find_operation(rejection_id) is None
+            assert store.find_artifact(rejection_id, "rejected-result") is None
+            # Simulate a legacy schema-8 cut that persisted only the intent.
+            effect, request = interrupted[0]
+            store.intent(rejection_id, effect, request)
             original_intent = store.operation(rejection_id)
             manifest = object_from(encode(object_from(original_intent.request_json.encode())["request"]))["manifest"]
             assert isinstance(manifest, str)

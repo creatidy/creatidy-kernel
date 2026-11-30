@@ -51,6 +51,7 @@ from creatidy_kernel.core.domain import (
     StartAttempt,
     WorkUnitStatus,
 )
+from creatidy_kernel.core.intake import object_from
 from creatidy_kernel.core.outcomes import Provenance, UsageObservation
 from creatidy_kernel.core.ownership import (
     COOPERATIVE_PROFILE,
@@ -423,58 +424,6 @@ class SQLiteProgramStore:
 
     def admit(self, program_id: str, command_key: str, command: DomainCommandType) -> Program:
         return self._admit(program_id, command_key, command, intent=None)
-
-    def finish_rejected_submission(self, claim: WorkClaim, revision: int, request: dict[str, object]) -> None:
-        """Finish a settled artifact submission only together with its exact rejection intent."""
-        attempt = claim.attempt
-        rejection = f"rejection:{attempt.attempt_id}"
-        reference = request.get("manifest")
-        if not isinstance(reference, str) or not reference.startswith("sha256:"):
-            raise OwnershipConflict("exact settled artifact rejection required")
-        data = self.artifact(claim.operation_id, "verification:" + reference[7:])
-        with (
-            self._gate,
-            self._workspace_cut(
-                (attempt.workspace_reference,), ((rejection, "rejected-result", data),), subjects=(claim,)
-            ) as readings,
-            self._transaction(readings),
-        ):
-            self.check_work_authority(attempt.program_id)
-            if (
-                claim.mode is not HandoffMode.PULL
-                or not (attempt.allocation_reference or "").startswith("artifact-pull-policy:")
-                or self.find_artifact(claim.operation_id, "pending-owner-candidate") is not None
-                or self.find_operation(f"acceptance:{attempt.attempt_id}") is not None
-            ):
-                raise OwnershipConflict("exact settled artifact rejection required")
-            result: object = json.loads(data)
-            subject = cast(dict[str, object], result).get("subject") if isinstance(result, dict) else None
-            if (
-                hashlib.sha256(data).hexdigest() != reference[7:]
-                or not isinstance(subject, dict)
-                or cast(dict[str, object], subject).get("attempt_digest") != attempt.digest
-                or cast(dict[str, object], subject).get("spec_digest") != attempt.spec_digest
-                or not isinstance(result, dict)
-                or "satisfaction" in result
-            ):
-                raise OwnershipConflict("retained verification differs from exact rejection")
-            self._check_work_claim(claim, authority=False, settled=True)
-            self._check_claim_candidate(
-                claim, hashlib.sha256(self.artifact(claim.operation_id, "ownership-candidate")).hexdigest()
-            )
-            self._admit_decision(
-                attempt.program_id,
-                f"ordinary-finish:{attempt.attempt_id}",
-                FinishAttempt(revision, claim.claimant, attempt.attempt_id),
-                (rejection, rejection, request),
-                rejected_claim=claim,
-            )
-            if self._finalize_artifact(rejection, "rejected-result", data) != reference:
-                raise OperationConflict("recovered rejection evidence differs")
-            reservation = self._work_record("reservation", claim.operation_id)
-            if reservation is None:
-                raise BudgetRefused("recovered rejection has no original reservation")
-            self._record_work_completion(reservation, reference)
 
     def admit_with_intent(
         self,
@@ -1896,14 +1845,14 @@ class SQLiteProgramStore:
         ):
             raise OwnershipConflict("publication/acceptance requires unchanged exact candidate handoff")
 
-    def check_claim_candidate(self, claim: WorkClaim, subject: str, *, historical_rejection: bool = False) -> None:
+    def check_claim_candidate(self, claim: WorkClaim, subject: str) -> None:
         self._assert_writer_thread()
         with (
             self._gate,
             self._workspace_cut((claim.attempt.workspace_reference,), subjects=(claim,)) as readings,
             self._transaction(readings),
         ):
-            self._check_work_claim(claim, authority=not historical_rejection, settled=True)
+            self._check_work_claim(claim, settled=True)
             self._check_claim_candidate(claim, subject)
 
     def submit_claim_candidate(
@@ -3639,42 +3588,99 @@ class SQLiteProgramStore:
                 raise BudgetRefused("completion has no original reservation")
             self._record_work_completion(reservation, evidence)
 
-    def reject_owner_candidate(
+    def commit_artifact_rejection(
         self,
-        program_id: str,
+        claim: WorkClaim,
         revision: int,
-        attempt_id: str,
         effect_key: str,
         request: dict[str, object],
         data: bytes,
     ) -> None:
-        """Commit the owner's exact rejection and logical completion together."""
+        """Atomically dispose of one exact settled artifact submission without renewing its lease."""
         self._assert_writer_thread()
-        operation_id = f"runtime:{attempt_id}"
+        spec = claim.attempt
+        program_id, attempt_id, operation_id = spec.program_id, spec.attempt_id, claim.operation_id
         rejection_id = f"rejection:{attempt_id}"
+        owner = request.get("owner_decision")
+        result = object_from(data)
+        subject = result.get("subject")
+        reference = "sha256:" + hashlib.sha256(data).hexdigest()
         self.check_work_authority(program_id)
-        with self._gate, self._transaction():
+        with (
+            self._gate,
+            self._workspace_cut(
+                (spec.workspace_reference,),
+                ((rejection_id, "rejected-result", data),),
+                subjects=() if owner is not None else (claim,),
+            ) as readings,
+            self._transaction(readings),
+        ):
             program = self._load_head(program_id)
+            attempt = program.attempt(attempt_id)
             reservation = self._work_record("reservation", operation_id)
+            pending = self.find_artifact(operation_id, "pending-owner-candidate")
             if (
                 program.revision != revision
+                or program.spec.digest != spec.spec_digest
+                or attempt.spec != spec
+                or claim.mode is not HandoffMode.PULL
+                or not (spec.allocation_reference or "").startswith("artifact-pull-policy:")
                 or reservation is None
                 or reservation["program"] != program_id
-                or program.attempt(attempt_id).status is not AttemptStatus.FINISHED
-                or any(item.source_attempt_id == attempt_id for item in program.satisfactions)
+                or reservation["attempt"] != attempt_id
+                or attempt.status not in {AttemptStatus.EXECUTING, AttemptStatus.FINISHED}
+                or self.find_operation(f"acceptance:{attempt_id}") is not None
+                or (pending is None) != (owner is None)
+                or not isinstance(subject, dict)
+                or cast(dict[str, object], subject).get("attempt_digest") != spec.digest
+                or cast(dict[str, object], subject).get("spec_digest") != spec.spec_digest
+                or "satisfaction" in result
+                or request.get("manifest") != reference
             ):
-                raise OperationConflict("owner rejection requires the current exact unaccepted Attempt")
+                raise OperationConflict("rejection requires the current exact settled, unaccepted artifact Attempt")
             self.check_work_authority(program_id)
-            self._insert_intent(rejection_id, effect_key, request, allow_existing=False)
-            reference = self._finalize_artifact(rejection_id, "rejected-result", data)
-            if request.get("manifest") != reference:
-                raise OperationConflict("owner rejection evidence differs")
+            self._check_report_revision(program_id)
+            self._check_work_claim(claim, authority=False, settled=True)
+            if pending is not None:
+                if (
+                    attempt.status is not AttemptStatus.FINISHED
+                    or not isinstance(owner, dict)
+                    or cast(dict[str, object], owner).get("owner") != program.spec.authority.owner_id
+                    or cast(dict[str, object], owner).get("pending") != hashlib.sha256(pending).hexdigest()
+                    or cast(dict[str, object], owner).get("accept") is not False
+                    or object_from(pending).get("subject") != subject
+                ):
+                    raise OperationConflict("owner rejection differs from the exact pending decision")
+            else:
+                self._check_claim_candidate(
+                    claim, hashlib.sha256(self.artifact(operation_id, "ownership-candidate")).hexdigest()
+                )
+            if attempt.status is AttemptStatus.EXECUTING:
+                self._admit_decision(
+                    program_id,
+                    f"ordinary-finish:{attempt_id}",
+                    FinishAttempt(revision, claim.claimant, attempt_id),
+                    (rejection_id, effect_key, request),
+                    rejected_claim=claim,
+                )
+            else:
+                self._insert_intent(rejection_id, effect_key, request, allow_existing=owner is None)
+            self._finalize_artifact(rejection_id, "rejected-result", data)
             self._record_work_completion(reservation, reference)
 
     def _resource_settled(self, reservation: dict[str, object]) -> bool:
         subject = self._settlement_subject(reservation)
         record = self._work_record("ownership-settlement", self._settlement_identity(subject, "trusted-profile"))
         return record is not None and all(record[key] == value for key, value in subject.items())
+
+    def artifact_check_settled(self, operation_id: str) -> bool:
+        self._assert_writer_thread()
+        reservation = self._work_record("reservation", operation_id)
+        return (
+            reservation is not None
+            and reservation["category"] == WorkKind.VERIFICATION.value
+            and self._resource_settled(reservation)
+        )
 
     def _validate_resource_settlement(self, record: dict[str, object], operation_id: str) -> None:
         reservation = self._work_record("reservation", cast(str, record["operation"]))

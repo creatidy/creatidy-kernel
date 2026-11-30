@@ -30,6 +30,7 @@ from creatidy_kernel.core.execution import (
     WorkspaceHandle,
 )
 from creatidy_kernel.core.intake import object_from
+from creatidy_kernel.core.ownership import WorkClaim
 from creatidy_kernel.core.resources import ResourceRequest
 from creatidy_kernel.core.verification import (
     AcceptedResult,
@@ -203,11 +204,12 @@ class OwnerCandidateDecision:
 
 
 class OwnerCandidateStore(ApplicationStore, Protocol):
-    def reject_owner_candidate(
+    def artifact_check_settled(self, operation_id: str) -> bool: ...
+
+    def commit_artifact_rejection(
         self,
-        program_id: str,
+        claim: WorkClaim,
         revision: int,
-        attempt_id: str,
         effect_key: str,
         request: dict[str, object],
         data: bytes,
@@ -215,9 +217,10 @@ class OwnerCandidateStore(ApplicationStore, Protocol):
 
 
 def reject_pending_candidate(
-    store: OwnerCandidateStore, attempt: AttemptSpec, policy: VerificationPolicy, decision: OwnerCandidateDecision
+    store: OwnerCandidateStore, claim: WorkClaim, policy: VerificationPolicy, decision: OwnerCandidateDecision
 ) -> str:
     """Dispose of a settled pending candidate without granting fresh acceptance authority."""
+    attempt = claim.attempt
     program = store.load(attempt.program_id)
     operation_id = f"runtime:{attempt.attempt_id}"
     pending = store.artifact(operation_id, "pending-owner-candidate")
@@ -267,10 +270,9 @@ def reject_pending_candidate(
             ],
         }
     )
-    store.reject_owner_candidate(
-        program.program_id,
+    store.commit_artifact_rejection(
+        claim,
         program.revision,
-        attempt.attempt_id,
         decision.effect_key(owner),
         {
             "manifest": "sha256:" + hashlib.sha256(rejected).hexdigest(),
@@ -286,6 +288,28 @@ def reject_pending_candidate(
 
 class Collector(Protocol):
     def collect(self, request: ExecutionRequest, candidate: Candidate, *, now: int) -> Collection: ...
+
+
+def candidate_review_request(
+    program: Program,
+    candidate: CandidateResult,
+    policy: VerificationPolicy,
+    *,
+    git: Collection | None = None,
+    custody: str | None = None,
+) -> ProductReviewRequest:
+    attempt = program.attempt(candidate.publication.attempt_id)
+    subject = exact_subject(
+        candidate,
+        attempt.spec.digest,
+        attempt.spec.spec_digest,
+        policy.reference.digest,
+        None if git is None else git.repository,
+        None if git is None else git.base,
+        None if git is None else git.head,
+        custody,
+    )
+    return ProductReviewRequest(candidate, subject, attempt.attempt_id, attempt.actor_id, policy.reference)
 
 
 class BudgetedChecks:
@@ -347,6 +371,8 @@ class BudgetedChecks:
             self._record_result(self.store, key, cached)
             return evidence
         if operation.attempts:
+            if isinstance(subject, ExternalEvidenceSubject):
+                raise BudgetRefused("original artifact verification result unknown; redispatch refused")
             self.store.retry_work(key)
             # Rechecking trusted deterministic observations is not replay of an
             # uncertain external effect. Native command producers retain their
@@ -379,22 +405,25 @@ class BudgetedChecks:
         checks: tuple[str, ...],
         *,
         retire_undispatched: bool = False,
-    ) -> None:
+    ) -> bool:
+        """Recover durable results; report any dispatched check without a result or exact settlement."""
+        unresolved = False
         for name in checks:
             key = cls._key(attempt_id, name, subject)
             cached = store.find_artifact(key, "result")
             if cached is None:
-                if retire_undispatched:
-                    op = store.find_operation(key)
-                    if (
-                        op is not None
-                        and op.status == "intent"
-                        and not op.attempts
-                        and op.effect_key == key
-                        and object_from(op.request_json.encode()).get("request")
-                        == {"subject": asdict(subject), "check": name}
-                    ):
-                        store.record_work_settlement(key, "exact-verification-never-dispatched", expected_fence=0)
+                op = store.find_operation(key)
+                if op is None:
+                    continue
+                if op.effect_key != key or object_from(op.request_json.encode()).get("request") != {
+                    "subject": asdict(subject),
+                    "check": name,
+                }:
+                    raise ValueError("retained verification differs from the exact check")
+                if op.attempts:
+                    unresolved |= not cast(OwnerCandidateStore, store).artifact_check_settled(key)
+                elif retire_undispatched and op.status == "intent":
+                    store.record_work_settlement(key, "exact-verification-never-dispatched", expected_fence=0)
                 continue
             op = store.operation(key)
             expected = {"subject": asdict(subject), "check": name}
@@ -415,6 +444,7 @@ class BudgetedChecks:
             ):
                 raise ValueError("retained verification differs from the dispatched check")
             cls._record_result(store, key, cached)
+        return not unresolved
 
     @staticmethod
     def _record_result(store: ApplicationStore, key: str, data: bytes) -> None:
@@ -874,6 +904,7 @@ def receive_candidate(
     owner_decision: OwnerCandidateDecision | None = None,
     external_producers: frozenset[str] | None = None,
     review_producer_binding: ReviewProducerBinding | None = None,
+    artifact_claim: WorkClaim | None = None,
 ) -> str:
     """Shared candidate reception, irrespective of cooperative or managed handoff.
 
@@ -887,6 +918,10 @@ def receive_candidate(
     store.check_work_authority(program.program_id)
     unit = program.spec.work_unit(unit_id)
     external = isinstance(collection, ExternalCollection)
+    if external != (artifact_claim is not None) or (
+        artifact_claim is not None and artifact_claim.attempt != program.attempt(attempt_id).spec
+    ):
+        raise ValueError("external reception requires the exact original claim")
     if (owner_required or owner_decision is not None) and not external:
         raise ValueError("explicit candidate owner acceptance is supported only for external subjects")
     if external != (external_producers is not None):
@@ -913,22 +948,8 @@ def receive_candidate(
     review_request: ProductReviewRequest | None = None
     review_checks: DurableProductReviewChecks | None = None
     if product_reviewer is not None and policy.reviewer_required:
-        subject = exact_subject(
-            proposal,
-            program.attempt(attempt_id).spec.digest,
-            program.spec.digest,
-            policy.reference.digest,
-            repository,
-            base,
-            head,
-            custody,
-        )
-        review_request = ProductReviewRequest(
-            proposal,
-            subject,
-            attempt_id,
-            program.attempt(attempt_id).actor_id,
-            policy.reference,
+        review_request = candidate_review_request(
+            program, proposal, policy, git=None if external else collection, custody=custody
         )
         review_checks = DurableProductReviewChecks(
             store,
@@ -990,22 +1011,24 @@ def receive_candidate(
         if review_result is not None and review_result.status is ProductReviewStatus.UNKNOWN:
             return "review_unknown"
         rejection_id = f"rejection:{attempt_id}"
-        store.intent(
-            rejection_id,
-            rejection_id,
-            {
-                "manifest": reference,
-                "product_review_status": review_result.status.value if review_result is not None else None,
-                "reason": "verification failed; bounded run paused",
-                "review_operation_id": (
-                    product_review_operation_id(review_request)
-                    if review_request is not None and review_result is not None
-                    else None
-                ),
-            },
-        )
-        store.finalize_artifact(rejection_id, "rejected-result", data)
-        store.record_work_completion(operation_id, reference)
+        rejection: dict[str, object] = {
+            "manifest": reference,
+            "product_review_status": review_result.status.value if review_result is not None else None,
+            "reason": "verification failed; bounded run paused",
+            "review_operation_id": (
+                product_review_operation_id(review_request)
+                if review_request is not None and review_result is not None
+                else None
+            ),
+        }
+        if artifact_claim is not None:
+            cast(OwnerCandidateStore, store).commit_artifact_rejection(
+                artifact_claim, program.revision, rejection_id, rejection, data
+            )
+        else:
+            store.intent(rejection_id, rejection_id, rejection)
+            store.finalize_artifact(rejection_id, "rejected-result", data)
+            store.record_work_completion(operation_id, reference)
         if review_result is not None and review_result.status in {
             ProductReviewStatus.OWNER_DECISION_NEEDED,
             ProductReviewStatus.COMMENT,

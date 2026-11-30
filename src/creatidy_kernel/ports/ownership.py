@@ -64,7 +64,7 @@ class OwnershipStore(Protocol):
 
     def claim_owned_operation(self, claim: WorkClaim, operation_id: str, subject: str, lease_seconds: int) -> int: ...
 
-    def check_claim_candidate(self, claim: WorkClaim, subject: str, *, historical_rejection: bool = False) -> None: ...
+    def check_claim_candidate(self, claim: WorkClaim, subject: str) -> None: ...
 
     def record_claim_proof(
         self,
@@ -203,6 +203,12 @@ class WorkOwnership:
         if self._witness is not None and self._witness.scope_unknown:
             self._store.quarantine_work_claim(claim, None, "configured profile producer reports unknown/escaped scope")
             raise OwnershipConflict("configured profile scope unknown; retained durable quarantine")
+
+    def authenticate_report(self, claim: WorkClaim, worker: Principal) -> None:
+        """Authenticate the requester without observing, extending or requiring a live lease."""
+        if worker.role != "worker" or worker != self._principal:
+            raise OwnershipConflict("report requires the original authenticated claimant")
+        self._bound_caller(claim)
 
     def _owner(self) -> str:
         if self._principal.role != "owner":
@@ -368,12 +374,6 @@ class WorkOwnership:
         subject = self.observe(claim)
         self._store.check_claim_candidate(claim, subject)
         return subject
-
-    def check_rejected_candidate(self, claim: WorkClaim, retained_subject: str) -> None:
-        """Fence an exact historical rejection without restoring execution authority."""
-        self._caller(claim)
-        self._owner()
-        self._store.check_claim_candidate(claim, retained_subject, historical_rejection=True)
 
     def dispatch(self, claim: WorkClaim, operation_id: str, *, lease_seconds: int) -> int:
         """Return only an outbox delivery fence, not a physical execution receipt."""

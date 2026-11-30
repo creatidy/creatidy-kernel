@@ -48,10 +48,8 @@ from creatidy_kernel.core.ordinary_qualified import (
 from creatidy_kernel.core.ownership import HandoffMode, WorkClaim
 from creatidy_kernel.core.verification import (
     CandidateResult,
-    ProductReviewRequest,
     RejectedResult,
     VerificationPolicy,
-    exact_subject,
 )
 from creatidy_kernel.ports.application import (
     BudgetedChecks,
@@ -59,6 +57,7 @@ from creatidy_kernel.ports.application import (
     ExternalCollection,
     OwnerCandidateDecision,
     OwnerCandidateStore,
+    candidate_review_request,
     manifest_bytes,
     receive_candidate,
     reject_pending_candidate,
@@ -91,7 +90,6 @@ class OrdinaryStore(IntakeStore, OwnershipStore, OwnerCandidateStore, Protocol):
         self, claim: WorkClaim, owner: str, subject: str, *, expected_revision: int | None = None
     ) -> None: ...
     def find_ordinary_preparation(self, claim: WorkClaim) -> bool: ...
-    def finish_rejected_submission(self, claim: WorkClaim, revision: int, request: dict[str, object]) -> None: ...
 
 
 class DependencyReader(Protocol):
@@ -1510,6 +1508,8 @@ class OrdinaryWorkClient:
     def report(
         self, handoff: OrdinaryHandoff, *, cooperative_receipt: str | None = None, expected_revision: int | None = None
     ) -> str:
+        if self.approved.proposal.artifact_plan is not None:
+            self.worker.authenticate_report(handoff.claim, self.principal)
         return self._report(handoff, cooperative_receipt=cooperative_receipt, expected_revision=expected_revision)
 
     def _check_artifact_handoff(self, handoff: OrdinaryHandoff) -> None:
@@ -1597,7 +1597,7 @@ class OrdinaryWorkClient:
                 return result
         if not decision.accept:
             self._check_work(check_sources=False)
-            return reject_pending_candidate(app.store, attempt, app.verification, decision)
+            return reject_pending_candidate(app.store, handoff.claim, app.verification, decision)
         return self._report(handoff, expected_revision=decision.expected_revision, owner_decision=decision)
 
     @staticmethod
@@ -1629,29 +1629,10 @@ class OrdinaryWorkClient:
             candidate,
             tuple((item.path, item.path) for item in candidate.artifacts.artifacts),
         )
-        policy = app.verification.reference
-        request = ProductReviewRequest(
-            result,
-            exact_subject(
-                result, attempt.digest, attempt.spec_digest, policy.digest, None, None, None, custody_manifest
-            ),
-            attempt.attempt_id,
-            program.attempt(attempt.attempt_id).actor_id,
-            policy,
-        )
+        request = candidate_review_request(program, result, app.verification, custody=custody_manifest)
         rejection = f"rejection:{attempt.attempt_id}"
         prior = app.store.find_operation(rejection)
         payload = None if prior is None else object_from(encode(object_from(prior.request_json.encode())["request"]))
-        if payload is not None and payload.get("product_review_status") is None:
-            if (
-                prior is None
-                or prior.effect_key != rejection
-                or payload.get("review_operation_id") is not None
-                or "owner_decision" in payload
-            ):
-                raise IntakeRefused("retained technical rejection differs from the original Attempt")
-            self._finish_retained_artifact_rejection(handoff, program, request, payload.get("manifest"))
-            return "rejected"
         operation = app.store.find_operation(product_review_operation_id(request))
         recovered = None
         if operation is not None and operation.attempts:
@@ -1668,42 +1649,38 @@ class OrdinaryWorkClient:
         status = None if recovered is None else recovered.status
         if status is ProductReviewStatus.UNKNOWN:
             return "review_unknown"
+        if not BudgetedChecks.settle_retained(app.store, attempt.attempt_id, request.subject, app.verification.checks):
+            return "verification_unknown"
         try:
             self._check_work(check_sources=False)
         except ValueError:
             if recovered is not None:
                 return "review_settled"  # Receipt only; no new Program disposition or authority.
             raise
-        if (
-            status is not None
-            and status
-            in {
-                ProductReviewStatus.APPROVED,
-                ProductReviewStatus.OWNER_DECISION_NEEDED,
-                ProductReviewStatus.COMMENT,
-                ProductReviewStatus.INVALID,
-            }
-            and payload is not None
-            and payload.get("reason") == "verification failed; bounded run paused"
-        ):
+        review_id = None if recovered is None else recovered.operation.operation_id
+        if payload is not None:
+            reference = payload.get("manifest")
             if (
                 prior is None
                 or prior.effect_key != rejection
-                or operation is None
-                or payload.get("review_operation_id") != operation.operation_id
+                or "owner_decision" in payload
+                or payload.get("review_operation_id") != review_id
                 or payload.get("product_review_status") != status
+                or not isinstance(reference, str)
+                or not re.fullmatch(r"sha256:[0-9a-f]{64}", reference)
             ):
-                raise IntakeRefused("retained rejection differs from the original review")
-            self._finish_retained_artifact_rejection(handoff, program, request, payload.get("manifest"))
-            return "rejected" if status is ProductReviewStatus.APPROVED else status.value
+                raise IntakeRefused("retained rejection differs from the original disposition")
+            data = app.store.artifact(handoff.claim.operation_id, "verification:" + reference[7:])
+            original = object_from(data)
+            if original.get("subject") != object_from(manifest_bytes(asdict(request.subject))) or original.get(
+                "candidate"
+            ) != object_from(manifest_bytes(asdict(result))):
+                raise IntakeRefused("retained verification differs from the rejected subject")
+            app.store.commit_artifact_rejection(handoff.claim, program.revision, rejection, payload, data)
+            return self._rejection_status(status)
         custody_lost = status in {None, ProductReviewStatus.APPROVED} and (
-            (payload is not None and self._artifact_recovery_reason(payload) is not None)
-            or (
-                program.attempt(attempt.attempt_id).status.value in {"executing", "finished"}
-                and app.store.find_operation(f"acceptance:{attempt.attempt_id}") is None
-                and app.store.find_artifact(handoff.claim.operation_id, "pending-owner-candidate") is None
-                and cast(ArtifactWorkspace, self.workspace).retained_output_lost(attempt, handoff.claim)
-            )
+            program.attempt(attempt.attempt_id).status.value in {"executing", "finished"}
+            and cast(ArtifactWorkspace, self.workspace).retained_output_lost(attempt, handoff.claim)
         )
         claim_elapsed = False
         if not custody_lost and status in {None, ProductReviewStatus.APPROVED} and prior is None:
@@ -1714,117 +1691,59 @@ class OrdinaryWorkClient:
                     claim_elapsed = True
                 else:
                     raise
-        escalation = status in {
+        retire = custody_lost or claim_elapsed
+        if not retire and status in {None, ProductReviewStatus.APPROVED}:
+            return None
+        if retire:
+            BudgetedChecks.settle_retained(
+                app.store, attempt.attempt_id, request.subject, app.verification.checks, retire_undispatched=True
+            )
+            if operation is not None and operation.status == "intent" and not operation.attempts:
+                app.store.record_work_settlement(
+                    operation.operation_id, "exact-review-never-dispatched", expected_fence=0
+                )
+        receipt = None if recovered is None else recovered.receipt
+        if receipt is not None and receipt.reviewer_id not in app.policy.evidence_producers:
+            raise IntakeRefused("recovered rejection lacks its approved review receipt")
+        data = manifest_bytes(
+            asdict(RejectedResult(result, request.subject, (), () if receipt is None else receipt.findings))
+        )
+        reason = (
+            ("exact artifact custody invalidated" if status is None else "exact reviewed artifact custody lost")
+            if custody_lost
+            else "exact artifact claim elapsed before disposition"
+            if claim_elapsed
+            else "original exact review requests changes"
+            if status is ProductReviewStatus.CHANGES_REQUESTED
+            else "original review delivery authoritatively absent; no automatic resend"
+            if status is ProductReviewStatus.ABSENT
+            else "original exact review disposition"
+        )
+        app.store.commit_artifact_rejection(
+            handoff.claim,
+            program.revision,
+            rejection,
+            {
+                "manifest": "sha256:" + digest(data),
+                "product_review_status": status,
+                "reason": reason,
+                "review_operation_id": review_id,
+            },
+            data,
+        )
+        return self._rejection_status(status)
+
+    @staticmethod
+    def _rejection_status(status: ProductReviewStatus | None) -> str:
+        if status is ProductReviewStatus.ABSENT:
+            return "review_absent"
+        if status in {
             ProductReviewStatus.OWNER_DECISION_NEEDED,
             ProductReviewStatus.COMMENT,
             ProductReviewStatus.INVALID,
-        }
-        if (
-            custody_lost
-            or claim_elapsed
-            or escalation
-            or status in {ProductReviewStatus.ABSENT, ProductReviewStatus.CHANGES_REQUESTED}
-        ):
-            self._check_work(check_sources=False)
-            if prior is None:
-                if (
-                    (custody_lost or claim_elapsed)
-                    and operation is not None
-                    and operation.status == "intent"
-                    and not operation.attempts
-                ):
-                    app.store.record_work_settlement(
-                        operation.operation_id, "exact-review-never-dispatched", expected_fence=0
-                    )
-                BudgetedChecks.settle_retained(
-                    app.store,
-                    attempt.attempt_id,
-                    request.subject,
-                    app.verification.checks,
-                    retire_undispatched=custody_lost or claim_elapsed,
-                )
-                submitted = app.store.artifact(handoff.claim.operation_id, "ownership-candidate")
-                self.control.check_rejected_candidate(handoff.claim, digest(submitted))
-            if app.store.load(program.program_id).revision != program.revision:
-                raise IntakeRefused("Program changed during review recovery")
-            receipt = None if recovered is None else recovered.receipt
-            review_id = None if recovered is None else recovered.operation.operation_id
-            changes = status is ProductReviewStatus.CHANGES_REQUESTED
-            if (changes or ((custody_lost or claim_elapsed) and status is not None)) and (
-                receipt is None or receipt.reviewer_id not in app.policy.evidence_producers
-            ):
-                raise IntakeRefused("recovered rejection lacks its approved review receipt")
-            findings = () if receipt is None else receipt.findings
-            data = manifest_bytes(asdict(RejectedResult(result, request.subject, (), findings)))
-            reference = "sha256:" + digest(data)
-            if prior is not None and payload is not None:
-                old_reference = payload.get("manifest")
-                if (
-                    prior.effect_key != rejection
-                    or payload.get("review_operation_id") != review_id
-                    or payload.get("product_review_status") != status
-                    or not isinstance(old_reference, str)
-                    or not re.fullmatch(r"sha256:[0-9a-f]{64}", old_reference)
-                    or (not changes and old_reference != reference)
-                ):
-                    raise IntakeRefused("retained rejection intent differs from recovered review")
-                if old_reference != reference:
-                    self._finish_retained_artifact_rejection(handoff, program, request, old_reference)
-                    return "rejected"
-            else:
-                app.store.finalize_artifact(handoff.claim.operation_id, "verification:" + reference[7:], data)
-                disposition: dict[str, object] = {
-                    "manifest": reference,
-                    "product_review_status": status,
-                    "reason": (
-                        (
-                            "exact artifact custody invalidated"
-                            if status is None
-                            else "exact reviewed artifact custody lost"
-                        )
-                        if custody_lost
-                        else "exact artifact claim elapsed before disposition"
-                        if claim_elapsed
-                        else "original exact review requests changes"
-                        if changes
-                        else "original exact review disposition"
-                        if escalation
-                        else "original review delivery authoritatively absent; no automatic resend"
-                    ),
-                    "review_operation_id": review_id,
-                }
-                if (custody_lost or claim_elapsed) and program.attempt(attempt.attempt_id).status.value == "executing":
-                    app.store.finish_rejected_submission(handoff.claim, program.revision, disposition)
-                    return "rejected"
-                else:
-                    app.store.intent(rejection, rejection, disposition)
-            app.store.record_work_completion(handoff.claim.operation_id, reference)
-            app.store.finalize_artifact(rejection, "rejected-result", data)
-            if escalation and status is not None:
-                return status.value
-            return "rejected" if changes or custody_lost or claim_elapsed else "review_absent"
-        return None
-
-    def _finish_retained_artifact_rejection(
-        self, handoff: OrdinaryHandoff, program: Program, request: ProductReviewRequest, reference: object
-    ) -> None:
-        app = self.application
-        self._check_work(check_sources=False)
-        if app.store.load(program.program_id).revision != program.revision:
-            raise IntakeRefused("Program changed during rejection recovery")
-        if not isinstance(reference, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", reference):
-            raise IntakeRefused("retained rejection lacks a verification reference")
-        data = app.store.artifact(handoff.claim.operation_id, "verification:" + reference[7:])
-        original = object_from(data)
-        if (
-            reference != "sha256:" + digest(data)
-            or original.get("subject") != object_from(manifest_bytes(asdict(request.subject)))
-            or original.get("candidate") != object_from(manifest_bytes(asdict(request.candidate)))
-            or "satisfaction" in original
-        ):
-            raise IntakeRefused("retained verification differs from the rejected subject")
-        app.store.record_work_completion(handoff.claim.operation_id, reference)
-        app.store.finalize_artifact(f"rejection:{handoff.attempt.attempt_id}", "rejected-result", data)
+        }:
+            return cast(ProductReviewStatus, status).value
+        return "rejected"
 
     def _report(
         self,
@@ -1934,23 +1853,7 @@ class OrdinaryWorkClient:
                     (name, "candidate.patch") for name in sorted(program.spec.work_unit(attempt.work_unit_id).outputs)
                 ),
             )
-            subject = exact_subject(
-                result,
-                attempt.digest,
-                program.spec.digest,
-                app.verification.reference.digest,
-                collection.repository,
-                collection.base,
-                collection.head,
-                None,
-            )
-            request = ProductReviewRequest(
-                result,
-                subject,
-                attempt.attempt_id,
-                program.attempt(attempt.attempt_id).actor_id,
-                app.verification.reference,
-            )
+            request = candidate_review_request(program, result, app.verification, git=collection)
             operation_id = product_review_operation_id(request)
             operations = app.store.operations(operation_id)
             if (
@@ -2016,4 +1919,5 @@ class OrdinaryWorkClient:
                 current_subject=current,
                 review_delivery=lambda operation, lease: self.control.dispatch(claim, operation, lease_seconds=lease),
                 admitted_checks=collection.checks if isinstance(collection, Collection) else None,
+                artifact_claim=None if plan is None else claim,
             )
