@@ -897,7 +897,7 @@ def receive_candidate(
     product_reviewer: ProductReviewDispatcher | None = None,
     deadline: int | None = None,
     cancel_requested: Callable[[], bool] | None = None,
-    current_subject: Callable[[], None] = lambda: None,
+    current_subject: Callable[[], int | None] = lambda: None,
     review_delivery: Callable[[str, int], int] | None = None,
     admitted_checks: CheckProducer | None = None,
     owner_required: bool = False,
@@ -1038,7 +1038,7 @@ def receive_candidate(
         return "rejected"
     if cancel_requested is not None and cancel_requested():
         return "cancel_requested"
-    current_subject()
+    source_fresh_until = current_subject()
     current = store.load(program.program_id)
     if current.revision != program.revision or current.spec.digest != program.spec.digest:
         raise ValueError("candidate reception Program changed while checking current subject")
@@ -1082,6 +1082,9 @@ def receive_candidate(
         decision = {"version": 1, "owner": program.spec.authority.owner_id, **asdict(owner_decision)}
         effect_key = owner_decision.effect_key(program.spec.authority.owner_id)
         acceptance["owner_decision"] = decision
+    freshness_bounds = [item.fresh_until for item in result.evidence]
+    if source_fresh_until is not None:
+        freshness_bounds.append(source_fresh_until)
     store.admit_with_intent(
         program.program_id,
         f"accept:{attempt_id}",
@@ -1089,11 +1092,7 @@ def receive_candidate(
         f"acceptance:{attempt_id}",
         effect_key,
         acceptance,
-        **(
-            {"evidence_fresh_until": min((item.fresh_until for item in result.evidence), default=None)}
-            if external
-            else {}
-        ),
+        **({"evidence_fresh_until": min(freshness_bounds, default=None)} if external else {}),
     )
     store.record_work_completion(operation_id, reference)
     return "accepted"

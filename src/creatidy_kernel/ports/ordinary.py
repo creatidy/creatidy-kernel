@@ -1916,7 +1916,7 @@ class OrdinaryWorkClient:
                 if recovered.status is ProductReviewStatus.UNKNOWN:
                     return "review_unknown"
 
-        def current() -> None:
+        def current() -> int | None:
             if isinstance(collection, ExternalCollection):
                 self._check_work(check_sources=False)
                 artifact_plan = cast(ArtifactPlan, plan)
@@ -1926,12 +1926,19 @@ class OrdinaryWorkClient:
                     self.control.candidate_subject(claim)
                     cast(ArtifactWorkspace, self.workspace).recheck_collection(attempt, external)
 
-                app.artifact_source_cut(
+                facts = app.artifact_source_cut(
                     artifact_plan, attempt.work_unit_id, self.approved.expires_at, after_reads=recheck_custody
                 )
-                return
+                return min(
+                    (
+                        min(fact.fresh_until, fact.observed_at + app.policy.freshness_seconds - 1)
+                        for fact in facts.values()
+                    ),
+                    default=None,
+                )
             app.check(self.approved)
             self.control.candidate_subject(claim)
+            return None
 
         guard = (
             nullcontext()

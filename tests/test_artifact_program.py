@@ -163,6 +163,8 @@ def _settle(client: OrdinaryWorkClient, handoff: OrdinaryHandoff, receipt: str) 
         "unreviewed-wrong-output",
         "expired-during-review",
         "expired-during-acceptance-preflight",
+        "source-expired-during-acceptance-preflight",
+        "source-policy-expired-during-acceptance-preflight",
         "absent-review",
         "amended-review-recovery",
         "amended-undispatched-review",
@@ -281,6 +283,7 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, mon
         "unreviewed-missing-check-result",
     }
     work = WorkBudgetPolicy(tuple((kind, 16) for kind in WorkKind), 1 if single_slot else 8, 4_000_000)
+    source_policy_age = 10 if scenario == "source-policy-expired-during-acceptance-preflight" else 100
     policy = OwnerPolicy(
         ref,
         BudgetPolicy(8, 4),
@@ -296,7 +299,7 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, mon
         frozenset(),
         frozenset({"schema-v1"}),
         frozenset({"fixture-checker", "artifact-custody", "cold-reviewer"}),
-        100,
+        source_policy_age,
         work_budget=work,
         project_budget=work,
         project_id="fixture-project",
@@ -535,14 +538,17 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, mon
 
     with SQLiteProgramStore(db, boot_clock=boot_clock) as store:
         client = bind(store, "make-dataset", create=False)
-        if scenario == "expired-during-acceptance-preflight":
+        if scenario.endswith("expired-during-acceptance-preflight"):
+            last_fresh = (
+                now + min(knowledge.ttl, source_policy_age - 1) if scenario.startswith("source-") else evidence_until
+            )
             admit = store.admit_with_intent
             capture = store._capture_workspace_footprint  # pyright: ignore[reportPrivateUsage] - inject at the store clock cut.
 
             def advance_during_capture(reference: str):
                 nonlocal now
                 result = capture(reference)
-                now = max(now, evidence_until + 1)
+                now = max(now, last_fresh + 1)
                 return result
 
             def admit_after_expiry(*args: Any, **kwargs: Any):
@@ -554,7 +560,9 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, mon
                 fault.setattr(store, "admit_with_intent", admit_after_expiry)
                 with pytest.raises(ValueError, match="expired during acceptance preflight"):
                     client.decide_artifact(OWNER, dataset_work, vote)
-            assert evidence_until < now < min(dataset_work.claim.expires_at, deadline)
+            assert last_fresh < now < min(dataset_work.claim.expires_at, deadline)
+            if scenario.startswith("source-"):
+                assert now < evidence_until
             assert store.find_operation(f"acceptance:{dataset_work.attempt.attempt_id}") is None
             assert not store.load("sensor").satisfactions
             assert client.pending_artifact(dataset_work)
