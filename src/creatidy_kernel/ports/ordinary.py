@@ -1770,10 +1770,10 @@ class OrdinaryWorkClient:
             self._check_artifact_handoff(handoff)
         historical = app.store.load(attempt.program_id)
         if plan is not None and historical.spec.digest != attempt.spec_digest:
-            if (
-                owner_decision is not None
-                or cooperative_receipt is not None
-                or (expected_revision is not None and historical.revision != expected_revision)
+            if owner_decision is not None:
+                raise IntakeRefused("ordinary approval or current Program differs")
+            if cooperative_receipt is not None or (
+                expected_revision is not None and historical.revision != expected_revision
             ):
                 raise IntakeRefused("superseded approval permits receipt reconciliation only")
             outcome = self._recover_artifact_review(handoff, historical)
