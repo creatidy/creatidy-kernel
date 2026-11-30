@@ -1887,9 +1887,10 @@ class OrdinaryWorkClient:
         if plan is not None:
             if expected_revision is not None and historical.revision != expected_revision:
                 raise IntakeRefused("caller expected revision is stale")
-            recovery = self._recover_artifact_review(handoff, historical)
-            if recovery is not None:
-                return recovery
+            if owner_decision is None:
+                recovery = self._recover_artifact_review(handoff, historical)
+                if recovery is not None:
+                    return recovery
         self._check_work(attempt.work_unit_id)
         if expected_revision is not None and app.store.load(attempt.program_id).revision != expected_revision:
             raise IntakeRefused("caller expected revision is stale")
