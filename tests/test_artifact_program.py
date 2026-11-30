@@ -161,6 +161,7 @@ def _settle(client: OrdinaryWorkClient, handoff: OrdinaryHandoff, receipt: str) 
         "unreviewed-wrong-output",
         "expired-during-review",
         "absent-review",
+        "amended-review-recovery",
         "historical",
         "unapproved-checker",
         "changed-producers",
@@ -1121,6 +1122,37 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, mon
             "scope": "fixture-project",
             "version": "1",
         }
+        if scenario == "amended-review-recovery":
+            proposal = report.application.propose_artifacts("sensor", "Amended sensor objective", plan)
+            report.application.approve(proposal, decision_id="review-amendment", expires_at=deadline)
+
+    if scenario == "amended-review-recovery":
+        with SQLiteProgramStore(db, boot_clock=boot_clock) as reopened:
+            app, workspace, worker, control = setup(reopened, "report-first", create=False)
+            with pytest.raises(IntakeRefused, match="historical approval"):
+                app.recover("fixture-go")
+            current = app.client(app.recover("review-amendment"), WORKER, workspace, worker, control, review)
+            with pytest.raises(IntakeRefused, match="exact artifact Program Attempt"):
+                current.report(report_work)
+            original = app.client(
+                app.recover("fixture-go", reconcile_only=True), WORKER, workspace, worker, control, review
+            )
+            with pytest.raises(IntakeRefused, match="current Program differs"):
+                original.request("superseded", work_unit="unrelated", lease_seconds=20)
+            with pytest.raises(OwnershipConflict):
+                control.release(report_work.claim, evidence="cannot release unknown review")
+            review.unknown = False
+            now += 61
+            previous = reopened.load("sensor")
+            assert original.report(report_work) == "review_settled"
+            assert reopened.load("sensor") == previous
+            assert reopened.find_operation(f"acceptance:{report_work.attempt.attempt_id}") is None
+            assert reopened.find_operation(f"rejection:{report_work.attempt.attempt_id}") is None
+            assert reopened.operation(review_id).attempts == 1 and review.calls == 2
+            control.release(report_work.claim, evidence="original review settled without dispatch")
+            unrelated = bind(reopened, "after-amendment-review", approval="review-amendment")
+            assert unrelated.request("after-amendment-review", work_unit="unrelated", lease_seconds=20)
+        return
 
     with SQLiteProgramStore(db, boot_clock=boot_clock) as store:
         report = bind(store, "report-first", create=False)

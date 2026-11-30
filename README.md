@@ -658,7 +658,9 @@ and bounded, explicitly linked remediation; an unknown review still blocks both.
 directory does not prove exact object loss. A dispatched check with no retained result is not rerun;
 the local callback cannot recover a lost reply. Without an exact trusted settlement witness, conflicting
 resources remain fenced. A witness can settle an effect but cannot supply passing evidence. An expired lease is
-not settlement; hidden inference or owner attention is not reported as zero.
+not settlement; hidden inference or owner attention is not reported as zero. After an amendment,
+`recover(decision_id, reconcile_only=True)` can reopen the original artifact approval for its existing review
+receipt. It does not restore authorization to submit, dispatch or accept under that approval.
 
 SQLite schema 8 fences earlier readers before authority. Existing history, Git verification,
 proposal and acceptance encodings are unchanged. Upgrade publishes a verified backup before its

@@ -77,6 +77,7 @@ from creatidy_kernel.ports.verification import (
 
 
 class OrdinaryStore(IntakeStore, OwnershipStore, OwnerCandidateStore, Protocol):
+    def recorded_program_decision(self, command_key: str) -> Program | None: ...
     def work_budget_status(self, program_id: str) -> dict[str, object]: ...
     def report_revision_guard(self, program_id: str, revision: int) -> AbstractContextManager[None]: ...
     def work_decision_time(self, program_id: str) -> int: ...
@@ -1074,12 +1075,18 @@ class OrdinaryProgram:
             ActivateProgram(program.revision, self.owner.actor_id),
         )
 
-    def recover(self, decision_id: str) -> OrdinaryApproval:
+    def recover(self, decision_id: str, *, reconcile_only: bool = False) -> OrdinaryApproval:
         """Read the exact installed decision without discovery or renewed authority."""
-        record = object_from(self.store.artifact(f"ordinary-program:approval:{decision_id}", "record"))
+        key = f"ordinary-program:approval:{decision_id}"
+        record = object_from(self.store.artifact(key, "record"))
         raw = self.store.artifact(f"ordinary-program:proposal:{record['proposal']}", "record")
         proposal = proposal_from(raw)
         program = self.store.load(proposal.program_id)
+        if reconcile_only and proposal.artifact_plan is not None and record["spec"] != program.spec.digest:
+            original = self.store.recorded_program_decision(key)
+            if original is None or original.program_id != program.program_id:
+                raise IntakeRefused("original artifact approval decision is unavailable")
+            program = original
         if (
             encode(proposal.payload) != raw
             or proposal.digest != record["proposal"]
@@ -1651,6 +1658,10 @@ class OrdinaryWorkClient:
             return "review_unknown"
         if not BudgetedChecks.settle_retained(app.store, attempt.attempt_id, request.subject, app.verification.checks):
             return "verification_unknown"
+        if program.spec.digest != attempt.spec_digest:
+            if recovered is None:
+                raise IntakeRefused("superseded artifact approval has no dispatched review to reconcile")
+            return "review_settled"
         try:
             self._check_work(check_sources=False)
         except ValueError:
@@ -1758,6 +1769,17 @@ class OrdinaryWorkClient:
         if plan is not None:
             self._check_artifact_handoff(handoff)
         historical = app.store.load(attempt.program_id)
+        if plan is not None and historical.spec.digest != attempt.spec_digest:
+            if (
+                owner_decision is not None
+                or cooperative_receipt is not None
+                or (expected_revision is not None and historical.revision != expected_revision)
+            ):
+                raise IntakeRefused("superseded approval permits receipt reconciliation only")
+            outcome = self._recover_artifact_review(handoff, historical)
+            if outcome is None:
+                raise IntakeRefused("superseded artifact approval has no dispatched review to reconcile")
+            return outcome
         state = historical.state(attempt.work_unit_id)
         if historical.spec.digest == attempt.spec_digest and any(
             fact.reference_id == state.satisfaction_id and fact.source_attempt_id == attempt.attempt_id

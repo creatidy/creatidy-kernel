@@ -4981,8 +4981,23 @@ class SQLiteProgramStore:
             return None
         if row["input_digest"] != input_digest:
             raise IdempotencyConflict("command key was already bound to different canonical input")
-        result_json = cast(str, row["result_json"])
-        if hashlib.sha256(result_json.encode("utf-8")).hexdigest() != row["result_digest"]:
+        return self._decode_command_result(cast(str, row["result_json"]), cast(str, row["result_digest"]))
+
+    def recorded_program_decision(self, command_key: str) -> Program | None:
+        """Read original admitted facts without applying the decision again."""
+        self._assert_writer_thread()
+        self._validate_command_key(command_key)
+        with self._gate:
+            row = self._connection.execute(
+                "SELECT result_json, result_digest FROM command_admissions WHERE command_key = ?", (command_key,)
+            ).fetchone()
+            if row is None:
+                return None
+            return self._decode_command_result(cast(str, row["result_json"]), cast(str, row["result_digest"]))
+
+    @staticmethod
+    def _decode_command_result(result_json: str, result_digest: str) -> Program:
+        if hashlib.sha256(result_json.encode("utf-8")).hexdigest() != result_digest:
             raise CorruptHistory("recorded command result digest does not match its contents")
         try:
             return program_from_json(result_json)
