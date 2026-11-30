@@ -661,9 +661,9 @@ resources remain fenced. A witness can settle an effect but cannot supply passin
 not settlement; hidden inference or owner attention is not reported as zero. After an amendment,
 `recover(decision_id, reconcile_only=True)` can reopen the original artifact approval for its existing review
 receipt. It does not restore authorization to submit, dispatch or accept under that approval.
-For cold receipt recovery during a custody outage, the trusted host can retain the original `root_identity`
-alongside its custody configuration and pass it back at composition. The pin reconstructs the original
-binding; all live reads still verify the actual root and object against the approved custody.
+For cold receipt recovery during a custody or Knowledge outage, the trusted host can retain the original
+`root_identity` and, for custody, `namespace_identity` and pass them back at composition. The pins reconstruct
+the original binding. All live reads still verify actual identities, and receipt-only recovery does not accept work.
 
 SQLite schema 8 fences earlier readers before authority. Existing history, Git verification,
 proposal and acceptance encodings are unchanged. Upgrade publishes a verified backup before its

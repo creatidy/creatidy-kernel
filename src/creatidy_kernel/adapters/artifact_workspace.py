@@ -49,6 +49,7 @@ class LocalArtifactCustody:
         *,
         digest_prefixes: tuple[str, ...],
         root_identity: tuple[int, int] | None = None,
+        namespace_identity: tuple[int, int] | None = None,
     ) -> None:
         if not TOKEN.fullmatch(key) or not root.is_absolute() or root == Path("/"):
             raise ValueError("explicit local artifact custody required")
@@ -63,31 +64,47 @@ class LocalArtifactCustody:
         self._digest_prefixes = tuple(
             prefix for i, prefix in enumerate(prefixes) if not any(prefix.startswith(p) for p in prefixes[:i])
         )
-        if root_identity is not None and (
-            type(root_identity) is not tuple
-            or len(root_identity) != 2
-            or any(type(part) is not int or part < 0 for part in root_identity)
+        if (root_identity is None) != (namespace_identity is None) or any(
+            type(pin) is not tuple or len(pin) != 2 or any(type(part) is not int or part < 0 for part in pin)
+            for pin in (root_identity, namespace_identity)
+            if pin is not None
         ):
             raise ValueError("invalid original custody root identity")
-        self._identity = self._root_identity() if root_identity is None else root_identity
+        self._identity, self.namespace_identity = (
+            self._identities()
+            if root_identity is None or namespace_identity is None
+            else (root_identity, namespace_identity)
+        )
 
     @property
     def root_identity(self) -> tuple[int, int]:
         """Original device/inode for host configuration; not a live custody witness."""
         return self._identity
 
-    def _root_identity(self) -> tuple[int, int]:
+    def _identities(self) -> tuple[tuple[int, int], tuple[int, int]]:
         fd = open_owned_directory(self.root)
         try:
             info = os.fstat(fd)
-            return (info.st_dev, info.st_ino)
+            objects = os.stat("sha256", dir_fd=fd, follow_symlinks=False)
+            if not stat.S_ISDIR(objects.st_mode) or objects.st_dev != info.st_dev:
+                raise IntakeRefused("external object or custody unavailable")
+            return (info.st_dev, info.st_ino), (objects.st_dev, objects.st_ino)
         finally:
             os.close(fd)
 
     @property
     def binding(self) -> str:
         return digest(
-            encode(["local-content-addressed-v2", self.key, str(self.root), self._identity, self._digest_prefixes])
+            encode(
+                [
+                    "local-content-addressed-v3",
+                    self.key,
+                    str(self.root),
+                    self._identity,
+                    self.namespace_identity,
+                    self._digest_prefixes,
+                ]
+            )
         )
 
     def _open(self, artifact: ExternalArtifact) -> int:
@@ -98,8 +115,9 @@ class LocalArtifactCustody:
                 raise IntakeRefused("external custody root changed")
             objects = os.open("sha256", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root)
             try:
-                if os.fstat(objects).st_dev != info.st_dev:
-                    raise IntakeRefused("external object directory crosses custody device")
+                namespace = os.fstat(objects)
+                if (namespace.st_dev, namespace.st_ino) != self.namespace_identity:
+                    raise IntakeRefused("external object or custody unavailable: namespace changed")
                 try:
                     return os.open(artifact.sha256, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=objects)
                 except FileNotFoundError as error:

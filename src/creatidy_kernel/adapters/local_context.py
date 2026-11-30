@@ -22,6 +22,7 @@ class LocalDocumentKnowledge:
         *,
         max_bytes: int = 1_000_000,
         ttl: int = 30,
+        root_identity: tuple[int, int] | None = None,
     ) -> None:
         if (binding.family, binding.implementation, binding.api_version) != (
             "knowledge",
@@ -45,6 +46,15 @@ class LocalDocumentKnowledge:
         self.binding, self.root, self.clock, self.authorize = binding, root, clock, authorize
         self.max_bytes, self.ttl = max_bytes, ttl
         self._configuration = (binding, root, max_bytes, ttl, authorize)
+        if root_identity is not None:
+            if (
+                type(root_identity) is not tuple
+                or len(root_identity) != 2
+                or any(type(part) is not int or part < 0 for part in root_identity)
+            ):
+                raise ValueError("invalid original local source root identity")
+            self.root_identity = root_identity
+            return
         descriptors: list[int] = []
         try:
             descriptor = self._root(descriptors)

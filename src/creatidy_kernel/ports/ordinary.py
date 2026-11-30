@@ -139,6 +139,7 @@ class OrdinaryApproval:
     decision_id: str
     expires_at: int
     program: Program
+    reconcile_only: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -1100,7 +1101,9 @@ class OrdinaryProgram:
             )
         ):
             raise IntakeRefused("historical approval, current policy or specification differs")
-        return OrdinaryApproval(proposal, self.policy.digest, decision_id, cast(int, record["expires_at"]), program)
+        return OrdinaryApproval(
+            proposal, self.policy.digest, decision_id, cast(int, record["expires_at"]), program, reconcile_only
+        )
 
     def stop(self, approved: OrdinaryApproval, reason: str, *, expected_revision: int | None = None) -> None:
         if not reason.strip() or self.recover(approved.decision_id).proposal != approved.proposal:
@@ -1129,6 +1132,8 @@ class OrdinaryProgram:
     def _check_approval(
         self, approved: OrdinaryApproval, *, work_unit: str | None = None, check_sources: bool = True
     ) -> None:
+        if approved.reconcile_only:
+            raise IntakeRefused("ordinary approval or current Program differs: receipt reconciliation only")
         key = f"ordinary-program:approval:{approved.decision_id}"
         if any(
             cut.obligation is not None and cut.obligation.decision_reference != approved.decision_id
@@ -1657,22 +1662,31 @@ class OrdinaryWorkClient:
         status = None if recovered is None else recovered.status
         if status is ProductReviewStatus.UNKNOWN:
             return "review_unknown"
-        if not BudgetedChecks.settle_retained(
-            app.store, attempt.attempt_id, request.subject, app.verification.checks, retire_undispatched=superseded
-        ):
-            return "verification_unknown"
-        if superseded:
-            if operation is not None and operation.status == "intent" and not operation.attempts:
+
+        def settle_checks(*, retire: bool) -> bool:
+            if retire and operation is not None and operation.status == "intent" and not operation.attempts:
                 app.store.record_work_settlement(
                     operation.operation_id, "exact-review-never-dispatched", expected_fence=0
                 )
+            return BudgetedChecks.settle_retained(
+                app.store, attempt.attempt_id, request.subject, app.verification.checks, retire_undispatched=retire
+            )
+
+        if superseded:
+            if not settle_checks(retire=True):
+                return "verification_unknown"
             return "review_settled" if recovered is not None else "superseded"
         try:
-            self._check_work(check_sources=False)
+            app.store.check_work_authority(attempt.program_id)
         except ValueError:
-            if recovered is not None:
-                return "review_settled"  # Receipt only; no new Program disposition or authority.
-            raise
+            if not settle_checks(retire=True):
+                return "verification_unknown"
+            return "review_settled" if recovered is not None else "authority_ended"
+        if not settle_checks(retire=False):
+            return "verification_unknown"
+        if self.approved.reconcile_only:
+            return "review_settled" if recovered is not None else None
+        self._check_work(check_sources=False)
         review_id = None if recovered is None else recovered.operation.operation_id
         if payload is not None:
             reference = payload.get("manifest")
@@ -1716,13 +1730,7 @@ class OrdinaryWorkClient:
         if not retire and status in {None, ProductReviewStatus.APPROVED}:
             return None
         if retire:
-            BudgetedChecks.settle_retained(
-                app.store, attempt.attempt_id, request.subject, app.verification.checks, retire_undispatched=True
-            )
-            if operation is not None and operation.status == "intent" and not operation.attempts:
-                app.store.record_work_settlement(
-                    operation.operation_id, "exact-review-never-dispatched", expected_fence=0
-                )
+            settle_checks(retire=True)
         receipt = None if recovered is None else recovered.receipt
         if receipt is not None and receipt.reviewer_id not in app.policy.evidence_producers:
             raise IntakeRefused("recovered rejection lacks its approved review receipt")
