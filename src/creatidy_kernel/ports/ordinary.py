@@ -91,6 +91,7 @@ class OrdinaryStore(IntakeStore, OwnershipStore, OwnerCandidateStore, Protocol):
         self, claim: WorkClaim, owner: str, subject: str, *, expected_revision: int | None = None
     ) -> None: ...
     def find_ordinary_preparation(self, claim: WorkClaim) -> bool: ...
+    def finish_rejected_submission(self, claim: WorkClaim, revision: int, request: dict[str, object]) -> None: ...
 
 
 class DependencyReader(Protocol):
@@ -1746,12 +1747,6 @@ class OrdinaryWorkClient:
                 self.control.check_rejected_candidate(handoff.claim, digest(submitted))
             if app.store.load(program.program_id).revision != program.revision:
                 raise IntakeRefused("Program changed during review recovery")
-            if (custody_lost or claim_elapsed) and program.attempt(attempt.attempt_id).status.value == "executing":
-                program = app.store.admit(
-                    program.program_id,
-                    f"ordinary-finish:{attempt.attempt_id}",
-                    FinishAttempt(program.revision, self.principal.actor_id, attempt.attempt_id),
-                )
             receipt = None if recovered is None else recovered.receipt
             review_id = None if recovered is None else recovered.operation.operation_id
             changes = status is ProductReviewStatus.CHANGES_REQUESTED
@@ -1778,30 +1773,31 @@ class OrdinaryWorkClient:
                     return "rejected"
             else:
                 app.store.finalize_artifact(handoff.claim.operation_id, "verification:" + reference[7:], data)
-                app.store.intent(
-                    rejection,
-                    rejection,
-                    {
-                        "manifest": reference,
-                        "product_review_status": status,
-                        "reason": (
-                            (
-                                "exact artifact custody invalidated"
-                                if status is None
-                                else "exact reviewed artifact custody lost"
-                            )
-                            if custody_lost
-                            else "exact artifact claim elapsed before disposition"
-                            if claim_elapsed
-                            else "original exact review requests changes"
-                            if changes
-                            else "original exact review disposition"
-                            if escalation
-                            else "original review delivery authoritatively absent; no automatic resend"
-                        ),
-                        "review_operation_id": review_id,
-                    },
-                )
+                disposition: dict[str, object] = {
+                    "manifest": reference,
+                    "product_review_status": status,
+                    "reason": (
+                        (
+                            "exact artifact custody invalidated"
+                            if status is None
+                            else "exact reviewed artifact custody lost"
+                        )
+                        if custody_lost
+                        else "exact artifact claim elapsed before disposition"
+                        if claim_elapsed
+                        else "original exact review requests changes"
+                        if changes
+                        else "original exact review disposition"
+                        if escalation
+                        else "original review delivery authoritatively absent; no automatic resend"
+                    ),
+                    "review_operation_id": review_id,
+                }
+                if (custody_lost or claim_elapsed) and program.attempt(attempt.attempt_id).status.value == "executing":
+                    app.store.finish_rejected_submission(handoff.claim, program.revision, disposition)
+                    return "rejected"
+                else:
+                    app.store.intent(rejection, rejection, disposition)
             app.store.record_work_completion(handoff.claim.operation_id, reference)
             app.store.finalize_artifact(rejection, "rejected-result", data)
             if escalation and status is not None:

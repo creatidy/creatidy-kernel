@@ -259,6 +259,7 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, mon
     )
     ref = PolicyReference("fixture-external", "1", digest(b"fixture-policy-v1"))
     single_slot = scenario.startswith("interrupted-owner-") or scenario in {
+        "unreviewed-first-collection-loss",
         "owner-pending-report-after-expiry",
         "interrupted-technical-completion",
         "lost-owner-escalation-reply",
@@ -755,6 +756,8 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, mon
                 assert store.find_artifact(work.claim.operation_id, "ownership-candidate") is not None
                 assert store.find_artifact(work.claim.operation_id, "external-custody-manifest") is None
                 assert store.load("sensor").attempt(work.attempt.attempt_id).status.value == "executing"
+                now += 101
+                assert now < deadline
             store.close()
             with SQLiteProgramStore(db, boot_clock=boot_clock) as reopened:
                 restored = bind(reopened, "lost-note", create=False)
