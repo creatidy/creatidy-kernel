@@ -165,6 +165,8 @@ def _settle(client: OrdinaryWorkClient, handoff: OrdinaryHandoff, receipt: str) 
         "expired-during-acceptance-preflight",
         "source-expired-during-acceptance-preflight",
         "source-policy-expired-during-acceptance-preflight",
+        "source-expired-during-preparation-preflight",
+        "source-expired-during-start-preflight",
         "absent-review",
         "amended-review-recovery",
         "amended-undispatched-review",
@@ -965,6 +967,39 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, mon
             return
 
         report = bind(store, "report-first")
+        if scenario in {"source-expired-during-preparation-preflight", "source-expired-during-start-preflight"}:
+            during_start = scenario == "source-expired-during-start-preflight"
+            capture = store._capture_workspace_footprint  # pyright: ignore[reportPrivateUsage] - inject at the store clock cut.
+            method = "admit" if during_start else "accept_ordinary_preparation"
+            operation = getattr(store, method)
+            original_revision = store.load("sensor").revision
+            handoff = report.request("report", work_unit="report", lease_seconds=100) if during_start else None
+            last_fresh = now + knowledge.ttl
+
+            def advance_during_capture(reference: str):
+                nonlocal now
+                result = capture(reference)
+                now = last_fresh + 1
+                return result
+
+            def handoff_after_expiry(*args: Any, **kwargs: Any):
+                with monkeypatch.context() as fault:
+                    fault.setattr(store, "_capture_workspace_footprint", advance_during_capture)
+                    return operation(*args, **kwargs)
+
+            with monkeypatch.context() as fault:
+                fault.setattr(store, method, handoff_after_expiry)
+                with pytest.raises(ValueError, match="expired during .* preflight"):
+                    if handoff is not None:
+                        report.start(handoff)
+                    else:
+                        report.request("report", work_unit="report", lease_seconds=100)
+            retained = store.load("sensor").attempts[-1]
+            assert retained.spec.work_unit_id == "report" and retained.status.value == "prepared"
+            if not during_start:
+                claim = report.worker.claim("report", original_revision, retained.spec, lease_seconds=100)
+                assert not store.find_ordinary_preparation(claim)
+            return
         if scenario in {
             "lost-approval-and-custody",
             "approved-integrity-mismatch",

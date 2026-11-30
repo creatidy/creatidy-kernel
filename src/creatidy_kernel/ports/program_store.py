@@ -33,7 +33,9 @@ class ProgramStore(Protocol):
 
     def load(self, program_id: str) -> Program: ...
 
-    def admit(self, program_id: str, command_key: str, command: DomainCommandType) -> Program: ...
+    def admit(
+        self, program_id: str, command_key: str, command: DomainCommandType, *, evidence_fresh_until: int | None = None
+    ) -> Program: ...
 
 
 class ApplicationStore(ProgramStore, Protocol):

@@ -88,7 +88,13 @@ class OrdinaryStore(IntakeStore, OwnershipStore, OwnerCandidateStore, Protocol):
         self, program_id: str, command_key: str, actor: str, evidence: str, *, expected_revision: int | None = None
     ) -> Program: ...
     def accept_ordinary_preparation(
-        self, claim: WorkClaim, owner: str, subject: str, *, expected_revision: int | None = None
+        self,
+        claim: WorkClaim,
+        owner: str,
+        subject: str,
+        *,
+        expected_revision: int | None = None,
+        evidence_fresh_until: int | None = None,
     ) -> None: ...
     def find_ordinary_preparation(self, claim: WorkClaim) -> bool: ...
 
@@ -575,6 +581,12 @@ class OrdinaryProgram:
         for source, fact in facts.values():
             self._require_source(source, fact, now)
         return {name: fact for name, (_, fact) in facts.items()}
+
+    def artifact_source_fresh_until(self, facts: dict[str, DriverFact]) -> int | None:
+        return min(
+            (min(fact.fresh_until, fact.observed_at + self.policy.freshness_seconds - 1) for fact in facts.values()),
+            default=None,
+        )
 
     def _record(self, key: str, payload: dict[str, object]) -> bytes:
         raw = encode(payload)
@@ -1227,15 +1239,16 @@ class OrdinaryWorkClient:
                 raise IntakeRefused("configured artifact custody differs from approved scope")
             self.application.check_artifact_approval(self.approved, work_unit=work_unit, check_sources=check_sources)
 
-    def _check_artifact_inputs(self, attempt: AttemptSpec) -> None:
+    def _check_artifact_inputs(self, attempt: AttemptSpec) -> int | None:
         plan = cast(ArtifactPlan, self.approved.proposal.artifact_plan)
         self._check_work(check_sources=False)
-        self.application.artifact_source_cut(
+        facts = self.application.artifact_source_cut(
             plan,
             attempt.work_unit_id,
             self.approved.expires_at,
             after_reads=lambda: self.workspace.restore(attempt),
         )
+        return self.application.artifact_source_fresh_until(facts)
 
     def request(
         self,
@@ -1394,9 +1407,14 @@ class OrdinaryWorkClient:
             )
             if self.control.observe(claim) != subject:
                 raise IntakeRefused("prepared workspace changed before owner admission")
-            if artifact_profile:
-                self._check_artifact_inputs(attempt)
-            app.store.accept_ordinary_preparation(claim, app.owner.actor_id, subject, expected_revision=claim_revision)
+            fresh_until = self._check_artifact_inputs(attempt) if artifact_profile else None
+            app.store.accept_ordinary_preparation(
+                claim,
+                app.owner.actor_id,
+                subject,
+                expected_revision=claim_revision,
+                **({"evidence_fresh_until": fresh_until} if artifact_profile else {}),
+            )
         return OrdinaryHandoff(attempt, claim)
 
     def start(self, handoff: OrdinaryHandoff, *, expected_revision: int | None = None) -> int | None:
@@ -1411,8 +1429,9 @@ class OrdinaryWorkClient:
             self._check_artifact_handoff(handoff)
             self.worker.check_current(handoff.claim, expected_revision=expected_revision)
         self.control.observe(handoff.claim)
+        fresh_until = None
         if self.approved.proposal.artifact_plan is not None:
-            self._check_artifact_inputs(handoff.attempt)
+            fresh_until = self._check_artifact_inputs(handoff.attempt)
             self.worker.check_current(handoff.claim, expected_revision=expected_revision)
         else:
             self.workspace.restore(handoff.attempt)
@@ -1426,6 +1445,7 @@ class OrdinaryWorkClient:
                 program.program_id,
                 f"ordinary-start:{handoff.attempt.attempt_id}",
                 StartAttempt(program.revision, self.principal.actor_id, handoff.attempt.attempt_id),
+                **({"evidence_fresh_until": fresh_until} if fresh_until is not None else {}),
             )
         return (
             self.control.dispatch(handoff.claim, handoff.claim.operation_id, lease_seconds=60)
@@ -1929,13 +1949,7 @@ class OrdinaryWorkClient:
                 facts = app.artifact_source_cut(
                     artifact_plan, attempt.work_unit_id, self.approved.expires_at, after_reads=recheck_custody
                 )
-                return min(
-                    (
-                        min(fact.fresh_until, fact.observed_at + app.policy.freshness_seconds - 1)
-                        for fact in facts.values()
-                    ),
-                    default=None,
-                )
+                return app.artifact_source_fresh_until(facts)
             app.check(self.approved)
             self.control.candidate_subject(claim)
             return None

@@ -422,8 +422,10 @@ class SQLiteProgramStore:
                 raise ProgramReadChanged("final store read cut changed during a callback")
             return program, value, now
 
-    def admit(self, program_id: str, command_key: str, command: DomainCommandType) -> Program:
-        return self._admit(program_id, command_key, command, intent=None)
+    def admit(
+        self, program_id: str, command_key: str, command: DomainCommandType, *, evidence_fresh_until: int | None = None
+    ) -> Program:
+        return self._admit(program_id, command_key, command, intent=None, evidence_fresh_until=evidence_fresh_until)
 
     def admit_with_intent(
         self,
@@ -511,8 +513,9 @@ class SQLiteProgramStore:
             return duplicate
         current = self._load_head(program_id)
         self._check_ownership_command(program_id, command, rejected_claim=rejected_claim)
-        if evidence_fresh_until is not None and self.work_decision_time(program_id) > evidence_fresh_until:
-            raise BudgetRefused("required verification evidence expired during acceptance preflight")
+        self._require_fresh_evidence(
+            program_id, evidence_fresh_until, "start" if isinstance(command, StartAttempt) else "acceptance"
+        )
         next_program = current.apply(command)
         if isinstance(command, SatisfyWorkUnit) and self._work_binding(program_id) is not None:
             self.check_work_authority(program_id)
@@ -1756,8 +1759,18 @@ class SQLiteProgramStore:
                 },
             )
 
+    def _require_fresh_evidence(self, program_id: str, fresh_until: int | None, phase: str) -> None:
+        if fresh_until is not None and self.work_decision_time(program_id) > fresh_until:
+            raise BudgetRefused(f"required evidence expired during {phase} preflight")
+
     def accept_ordinary_preparation(
-        self, claim: WorkClaim, owner: str, subject: str, *, expected_revision: int | None = None
+        self,
+        claim: WorkClaim,
+        owner: str,
+        subject: str,
+        *,
+        expected_revision: int | None = None,
+        evidence_fresh_until: int | None = None,
     ) -> None:
         """Admit exact controller materialization before any worker dispatch, without claiming settlement."""
         self._assert_writer_thread()
@@ -1795,6 +1808,7 @@ class SQLiteProgramStore:
             ):
                 raise OwnershipConflict("exact original controller preparation before dispatch required")
             self._check_current_workspace_subject(claim, subject)
+            self._require_fresh_evidence(program.program_id, evidence_fresh_until, "preparation")
             self._write_work_record(
                 "ownership-prepared",
                 f"{claim.command_key}:{subject}",
