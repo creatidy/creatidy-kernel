@@ -30,6 +30,12 @@ are untrusted code; execute them without owner credentials. Trusted gate definit
 weakened by the candidate they judge.
 
 For code changes, bind review/CI to repository, base/head revision and tested merge tree when relevant.
+
+The bounded non-code profile in ADR 0012 binds verification and any policy-required intermediate
+owner acceptance or rejection to the exact external artifact subject and Program revision. Technical
+verification and independent review do not substitute for that owner decision. No intermediate
+acceptance authorizes a later external effect, publication or deployment, and an unavailable or
+changed artifact cannot inherit acceptance or enable dependent work.
 A cold reviewer gets the specification, code and evidence but no implementer's conversation or
 claimed verdict. New remediation requires a new candidate and fresh independent review. Preserve
 old findings; do not relabel their subjects. Acceptance of a patch is not a merge or deployment.

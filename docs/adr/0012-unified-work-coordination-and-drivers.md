@@ -30,6 +30,14 @@ push workflow database or frontend authority engine. A mode is a property of a p
 not a new Program lifecycle. Moving modes requires settlement and a new authorized Attempt, not
 rewriting an old Attempt's provenance or attaching to an owner's session.
 
+### Bounded Non-Code Profile
+
+The owner-approved [#141 clarification](https://forgejo.creatidy.com/Creatidy/creatidy-kernel/issues/141#issuecomment-24088)
+allows an opt-in, tracker-free profile for a finite, versioned non-code Program under the same
+ProgramSpec, WorkUnit, Attempt, budget, and ownership contracts. This profile is cooperative pull
+only; it adds neither managed push nor a general workflow platform. Production, external retention,
+and domain validation remain outside Kernel. The trust and settlement limits of ADR 0011 still apply.
+
 ## Ownership
 
 | Owner | Authoritative responsibility | Boundary |
@@ -60,7 +68,7 @@ records through their functional deliveries. CLI, MCP, HTTP or SDK entrances cal
 | Claim / reserve | On the single writer, atomically compare current work/spec/policy revision, owner authority, eligibility, resource conflicts and finite capacity; bind one claimant, Attempt preparation identity, reservation and increasing fencing generation. This work claim is not the existing outbox delivery claim. Repeating a command key with identical input returns its recorded outcome; changed input conflicts. |
 | Handoff | Persist immutable approved scope, original time envelope, capabilities/profile, workspace/context/source subjects and allocation evidence with Attempt and Operation before permitting a push start or returning a pull work grant. A discovery response is not a grant. Uncertain handoff receipt is reconciled, not a second Attempt. |
 | Report / renew | Authenticate claimant and exact Attempt/generation, check current scope and original deadline. Progress may be lossy; authority changes, candidate/effect receipts and decisions are durable. Renewal cannot extend original authority or revive a stale generation. Quiet work need not be stalled. |
-| Submit / verify | Bind immutable collected candidate artifacts and exact base/head/spec/policy to the Attempt. Check trusted preconditions before candidate commands; run policy-selected verification outside author authority and with the selected execution safety profile. Submission is not acceptance. |
+| Submit / verify | Bind the exact candidate, specification and policy to the Attempt. For Git, retain exact repository/base/head requirements; for the non-code profile, bind the exact external artifact manifest and custody evidence instead (ADR 0003). Check trusted preconditions before candidate commands; run policy-selected verification outside author authority and with the selected execution safety profile. Submission is not acceptance. |
 | Review / remediate | Use the existing durable product review flow with a fresh separate read-scoped conversation and exact subject. Review receipt, verdict, findings and transport success differ. Fixes consume a new authorized Attempt within shared limits; changed head/base/spec/policy invalidates applicable checks/review. |
 | Accept / synchronize | Only Kernel validates all exact-subject evidence, current authority, applicable predecessors and task-scope settlement. Record acceptance atomically with enabling successors; separately journal each authorized SCM/tracker/notification effect. Acceptance grants no automatic merge, publication or deployment. |
 | STOP / expire / recover | Persist revoke/cancel intent, deny new admissions/effects, fence stale reports and initiate only supported cancellation. Reconcile exact original handles and effects; never renew, reroute, resubmit or infer absence from incomplete search. Retain evidence/workspace while conflicting work is uncertain. |

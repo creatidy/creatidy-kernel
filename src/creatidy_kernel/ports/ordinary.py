@@ -27,6 +27,7 @@ from creatidy_kernel.core.domain import (
 )
 from creatidy_kernel.core.drivers import DriverFact, DriverSubject, EdgeObligation, WorkObservation
 from creatidy_kernel.core.execution import Candidate
+from creatidy_kernel.core.external_artifacts import SHA256, TOKEN
 from creatidy_kernel.core.intake import (
     Declaration,
     Draft,
@@ -37,7 +38,7 @@ from creatidy_kernel.core.intake import (
     encode,
     object_from,
 )
-from creatidy_kernel.core.ordinary import DependencyEvidence, OrdinaryProposal
+from creatidy_kernel.core.ordinary import ArtifactPlan, DependencyEvidence, OrdinaryProposal
 from creatidy_kernel.core.ordinary_qualified import (
     QualifiedBaseline,
     QualifiedDependencyCut,
@@ -45,21 +46,38 @@ from creatidy_kernel.core.ordinary_qualified import (
     QualifiedReadiness,
 )
 from creatidy_kernel.core.ownership import HandoffMode, WorkClaim
-from creatidy_kernel.core.verification import CandidateResult, EvidenceSubject, ProductReviewRequest, VerificationPolicy
-from creatidy_kernel.ports.application import Collection, receive_candidate, remediation_context
-from creatidy_kernel.ports.drivers import SourceManagement, WorkManagement
+from creatidy_kernel.core.verification import (
+    CandidateResult,
+    RejectedResult,
+    VerificationPolicy,
+)
+from creatidy_kernel.ports.application import (
+    BudgetedChecks,
+    Collection,
+    ExternalCollection,
+    OwnerCandidateDecision,
+    OwnerCandidateStore,
+    candidate_review_request,
+    manifest_bytes,
+    receive_candidate,
+    reject_pending_candidate,
+    remediation_context,
+)
+from creatidy_kernel.ports.drivers import Knowledge, SourceManagement, WorkManagement
 from creatidy_kernel.ports.intake import IntakeStore, OrdinaryIntake, draft_from
 from creatidy_kernel.ports.ownership import OwnershipStore, WorkOwnership
 from creatidy_kernel.ports.program_store import OperationRecord
 from creatidy_kernel.ports.verification import (
     ProductReviewDispatcher,
     ProductReviewStatus,
+    ReviewProducerBinding,
     dispatch_product_review,
     product_review_operation_id,
 )
 
 
-class OrdinaryStore(IntakeStore, OwnershipStore, Protocol):
+class OrdinaryStore(IntakeStore, OwnershipStore, OwnerCandidateStore, Protocol):
+    def recorded_program_decision(self, command_key: str) -> Program | None: ...
     def work_budget_status(self, program_id: str) -> dict[str, object]: ...
     def report_revision_guard(self, program_id: str, revision: int) -> AbstractContextManager[None]: ...
     def work_decision_time(self, program_id: str) -> int: ...
@@ -70,7 +88,13 @@ class OrdinaryStore(IntakeStore, OwnershipStore, Protocol):
         self, program_id: str, command_key: str, actor: str, evidence: str, *, expected_revision: int | None = None
     ) -> Program: ...
     def accept_ordinary_preparation(
-        self, claim: WorkClaim, owner: str, subject: str, *, expected_revision: int | None = None
+        self,
+        claim: WorkClaim,
+        owner: str,
+        subject: str,
+        *,
+        expected_revision: int | None = None,
+        evidence_fresh_until: int | None = None,
     ) -> None: ...
     def find_ordinary_preparation(self, claim: WorkClaim) -> bool: ...
 
@@ -96,7 +120,17 @@ class OrdinaryWorkspace(Protocol):
     def reference(self) -> str: ...
     def initialize(self, attempt: AttemptSpec, check_current: Callable[[], None]) -> str: ...
     def restore(self, attempt: AttemptSpec) -> None: ...
-    def collect(self, attempt: AttemptSpec, claim: WorkClaim) -> tuple[Candidate, Collection]: ...
+    def collect(self, attempt: AttemptSpec, claim: WorkClaim) -> tuple[Candidate, Collection | ExternalCollection]: ...
+
+
+class ArtifactWorkspace(OrdinaryWorkspace, Protocol):
+    @property
+    def artifact_binding(self) -> str: ...
+    def read_artifact_input(self, attempt: AttemptSpec, name: str) -> bytes: ...
+    def retained_candidate(self, attempt: AttemptSpec, claim: WorkClaim) -> tuple[Candidate, str] | None: ...
+    def retained_output_lost(self, attempt: AttemptSpec, claim: WorkClaim) -> bool: ...
+    def validate_submission(self, attempt: AttemptSpec, snapshot: bytes) -> None: ...
+    def recheck_collection(self, attempt: AttemptSpec, collection: ExternalCollection) -> None: ...
 
 
 class OrdinaryReviewer(ProductReviewDispatcher, Protocol):
@@ -111,6 +145,7 @@ class OrdinaryApproval:
     decision_id: str
     expires_at: int
     program: Program
+    reconcile_only: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -128,9 +163,11 @@ def proposal_from(raw: bytes) -> OrdinaryProposal:
         fields |= {"qualified_cuts"}
     elif version == 3:
         fields |= {"qualified_cuts", "qualified_drafts"}
+    elif version == 4:
+        fields |= {"artifact_plan"}
     if (
         type(version) is not int
-        or version not in (1, 2, 3)
+        or version not in (1, 2, 3, 4)
         or set(value) != fields
         or value.get("kind") != "ordinary-program-proposal"
         or any(
@@ -165,6 +202,7 @@ def proposal_from(raw: bytes) -> OrdinaryProposal:
                 for item in cast(list[object], value.get("qualified_cuts", []))
             ),
             tuple(QualifiedDraft.parse(encode(item)) for item in cast(list[object], value.get("qualified_drafts", []))),
+            None if version != 4 else ArtifactPlan.parse(value["artifact_plan"]),
         )
         if encode(proposal.payload) != raw:
             raise IntakeRefused("noncanonical historical ordinary proposal")
@@ -177,8 +215,8 @@ class OrdinaryProgram:
     def __init__(
         self,
         store: OrdinaryStore,
-        intake: OrdinaryIntake,
-        dependencies: DependencyReader,
+        intake: OrdinaryIntake | None,
+        dependencies: DependencyReader | None,
         owner: Principal,
         policy: OwnerPolicy,
         verification: VerificationPolicy,
@@ -189,13 +227,37 @@ class OrdinaryProgram:
         qualified_scm: tuple[SourceManagement, ...] = (),
         qualified_baselines: QualifiedBaselineReader | None = None,
         qualified_readiness: QualifiedReadinessReader | None = None,
+        artifact_binding: str | None = None,
+        knowledge: Knowledge | None = None,
+        review_binding: ReviewProducerBinding | None = None,
     ) -> None:
         if (
             owner.role != "owner"
             or owner.actor_id != policy.authority.owner_id
             or verification.reference != policy.reference
-            or not verification.reviewer_required
-            or not {"paths", "structural", "commands"}.issubset(verification.checks)
+            or (
+                artifact_binding is None
+                and (
+                    not verification.reviewer_required
+                    or not {"paths", "structural", "commands"}.issubset(verification.checks)
+                    or review_binding is not None
+                )
+            )
+            or (
+                artifact_binding is not None
+                and (
+                    not SHA256.fullmatch(artifact_binding)
+                    or verification.checks[0] != "artifact_integrity"
+                    or intake is not None
+                    or dependencies is not None
+                    or qualified_work
+                    or qualified_scm
+                    or qualified_baselines is not None
+                    or qualified_readiness is not None
+                    or (type(review_binding) is ReviewProducerBinding) != verification.reviewer_required
+                    or (review_binding is not None and review_binding.reviewer_id not in policy.evidence_producers)
+                )
+            )
             or "independent_review" in verification.checks
             or policy.work_budget is None
             or policy.project_budget is None
@@ -203,6 +265,8 @@ class OrdinaryProgram:
         ):
             raise IntakeRefused("trusted owner, finite work envelope and required independent review must be bound")
         self.store, self.intake, self.dependencies = store, intake, dependencies
+        self.artifact_binding, self.knowledge = artifact_binding, knowledge
+        self.review_binding = review_binding
         self.owner, self.policy, self.verification, self.clock = owner, policy, verification, clock
         if any(driver.binding.family != "work" for driver in qualified_work) or len(
             {driver.binding for driver in qualified_work}
@@ -219,6 +283,7 @@ class OrdinaryProgram:
         if (
             set(profile) != {"harness", "provider", "model", "effort", "trust"}
             or profile["harness"] not in {"kilo-pull", "codex", "kilo-pull+codex"}
+            or (artifact_binding is not None and profile["harness"] != "kilo-pull")
             or profile["trust"] != "trusted_development"
             or any(
                 value is not None and (type(value) is not str or not value)
@@ -227,8 +292,26 @@ class OrdinaryProgram:
         ):
             raise IntakeRefused("closed owner-bound basic harness profile required; no secrets or executable recipes")
         self.execution_profile = execution_profile
-        self.execution_reference = "basic-harness-policy:" + digest(execution_profile)
+        self.execution_reference = self._execution_reference()
         self._record("ordinary-harness:" + digest(execution_profile), {"profile": profile})
+
+    def _execution_reference(self) -> str:
+        if self.artifact_binding is None:
+            return "basic-harness-policy:" + digest(self.execution_profile)
+        return "artifact-pull-policy:v5:" + digest(
+            encode(
+                [
+                    self.execution_profile.decode(),
+                    self.artifact_binding,
+                    self.verification.reference.payload(),
+                    self.verification.checks,
+                    self.verification.reviewer_required,
+                    None if self.review_binding is None else asdict(self.review_binding),
+                    sorted(self.policy.evidence_producers),
+                    getattr(self.knowledge, "scope_reference", None),
+                ]
+            )
+        )
 
     def observe_qualified_dependencies(
         self,
@@ -404,6 +487,8 @@ class OrdinaryProgram:
         qualified_cuts: tuple[QualifiedDependencyCut, ...] = (),
         qualified_drafts: tuple[QualifiedDraft, ...] = (),
     ) -> OrdinaryProposal:
+        if self.intake is None or self.dependencies is None:
+            raise IntakeRefused("engineering intake is not configured")
         drafts: list[Draft] = []
         received: list[DependencyEvidence] = []
         for task_id, subject, declaration in selections:
@@ -420,6 +505,89 @@ class OrdinaryProgram:
         self._record(f"ordinary-program:proposal:{proposal.digest}", proposal.payload)
         return proposal
 
+    def propose_artifacts(self, program_id: str, objective: str, plan: ArtifactPlan) -> OrdinaryProposal:
+        """Prepare inert owner-selected meaning without tracker or Git facts."""
+        proposal = OrdinaryProposal(program_id, objective, (), (), artifact_plan=plan)
+        self._spec(proposal, None)
+        self._record(f"ordinary-program:proposal:{proposal.digest}", proposal.payload)
+        return proposal
+
+    def _observe_source(self, subject: DriverSubject) -> DriverFact:
+        knowledge = self.knowledge
+        if knowledge is None or knowledge.binding != subject.binding or subject.revision is None:
+            raise IntakeRefused("exact configured knowledge source unavailable")
+        # This existing contract checks the pinned digest of the live path, not a version archive.
+        binding = subject.binding
+        if (binding.family, binding.implementation, binding.version, binding.api_version, subject.kind) != (
+            "knowledge",
+            "local-documents",
+            "1",
+            "file-snapshot-v1",
+            "document",
+        ):
+            raise IntakeRefused("knowledge binding does not establish current applicability for artifact Programs")
+        fact = knowledge.content(subject.key, subject.revision)
+        if (
+            knowledge.binding != binding
+            or self.knowledge is not knowledge
+            or not isinstance(getattr(knowledge, "scope_reference", None), str)
+            or self.execution_reference != self._execution_reference()
+        ):
+            raise IntakeRefused("configured artifact knowledge source changed during observation")
+        return fact
+
+    def _require_source(self, subject: DriverSubject, fact: DriverFact, now: int) -> None:
+        fact.require_current(now)
+        if (
+            fact.subject != subject
+            or not fact.complete
+            or fact.qualification
+            != "authorized-local-file-snapshot;presence-and-rights-rechecked;not-a-document-version-service"
+            or now >= fact.observed_at + self.policy.freshness_seconds
+        ):
+            raise IntakeRefused("required source revision, current rights or provenance unavailable")
+
+    def artifact_source_cut(
+        self,
+        plan: ArtifactPlan,
+        work_unit: str | None,
+        expires_at: int,
+        *,
+        after_reads: Callable[[], None] | None = None,
+    ) -> dict[str, DriverFact]:
+        applicable: set[str] | None = None
+        if work_unit is not None:
+            stages = {stage.unit: stage for stage in plan.stages}
+            applicable = set()
+            visited: set[str] = set()
+            pending = [work_unit]
+            while pending:
+                unit = pending.pop()
+                if unit not in visited:
+                    stage = stages[unit]
+                    visited.add(unit)
+                    applicable.update(stage.inputs)
+                    pending.extend(stage.predecessors)
+        facts = {
+            name: (source, self._observe_source(source))
+            for name, source in plan.sources
+            if applicable is None or name in applicable
+        }
+        if after_reads is not None:
+            after_reads()
+        now = self.clock()
+        if now >= expires_at:
+            raise IntakeRefused("original artifact Program approval expired")
+        for source, fact in facts.values():
+            self._require_source(source, fact, now)
+        return {name: fact for name, (_, fact) in facts.items()}
+
+    def artifact_source_fresh_until(self, facts: dict[str, DriverFact]) -> int | None:
+        return min(
+            (min(fact.fresh_until, fact.observed_at + self.policy.freshness_seconds - 1) for fact in facts.values()),
+            default=None,
+        )
+
     def _record(self, key: str, payload: dict[str, object]) -> bytes:
         raw = encode(payload)
         self.store.intent(key, key, {"kind": "ordinary-intake-record", "version": 1, "bytes": raw.decode()})
@@ -435,6 +603,14 @@ class OrdinaryProgram:
             raise IntakeRefused("qualified CI check and exact build selection must agree")
 
     def _spec(self, proposal: OrdinaryProposal, previous: Program | None) -> ProgramSpec:
+        if (proposal.artifact_plan is None) != (self.artifact_binding is None):
+            raise IntakeRefused("proposal and configured Program profile differ")
+        if proposal.artifact_plan is not None:
+            return self._artifact_spec(proposal, proposal.artifact_plan, previous)
+        if previous is not None and any(
+            item.name == "ordinary:artifact-profile" for item in previous.spec.initial_inputs
+        ):
+            raise IntakeRefused("an existing artifact Program cannot switch evidence arms")
         self._check_qualified_verification_order(proposal)
         if any(cut.required for cut in proposal.qualified_cuts):
             raise IntakeRefused("qualified predecessors cannot yet be mapped to ordinary work units")
@@ -538,7 +714,65 @@ class OrdinaryProgram:
             )
         )
 
-    def current(self, proposal: OrdinaryProposal, expires_at: int) -> None:
+    def _artifact_spec(self, proposal: OrdinaryProposal, plan: ArtifactPlan, previous: Program | None) -> ProgramSpec:
+        selected = {name for stage in plan.stages for name in stage.inputs}
+        if any(name not in selected for name, _ in plan.sources):
+            raise IntakeRefused("every selected source must be consumed by a WorkUnit")
+        inputs = [InputBinding(name, source.reference) for name, source in plan.sources]
+        inputs.append(InputBinding("ordinary:artifact-profile", self._execution_reference()))
+        units: list[WorkUnit] = []
+        for stage in plan.stages:
+            name = f"ordinary:stage:{stage.unit}"
+            inputs.append(InputBinding(name, "sha256:" + digest(encode(stage.payload))))
+            units.append(
+                WorkUnit(
+                    stage.unit,
+                    stage.method,
+                    stage.predecessors,
+                    frozenset((*stage.inputs, name, "ordinary:artifact-profile")),
+                    frozenset(stage.outputs),
+                    self.verification.checks,
+                    self.policy.reference,
+                )
+            )
+        if previous is None:
+            return ProgramSpec(
+                proposal.program_id,
+                proposal.objective,
+                tuple(units),
+                tuple(inputs),
+                self.policy.budget,
+                self.policy.authority,
+                acceptance_criteria=self.verification.checks,
+                policy_references=(self.policy.reference,),
+            )
+        if not any(item.name == "ordinary:artifact-profile" for item in previous.spec.initial_inputs):
+            raise IntakeRefused("an existing Git Program cannot switch evidence arms")
+        return previous.spec.amend(
+            SpecAmendment(
+                previous.spec.revision,
+                objective=proposal.objective,
+                work_units=tuple(units),
+                initial_inputs=tuple(inputs),
+                budget=self.policy.budget,
+                authority=self.policy.authority,
+                acceptance_criteria=self.verification.checks,
+                policy_references=(self.policy.reference,),
+            )
+        )
+
+    def current(
+        self, proposal: OrdinaryProposal, expires_at: int, *, work_unit: str | None = None, check_sources: bool = True
+    ) -> None:
+        if proposal.artifact_plan is not None:
+            self.approval_scope(proposal)
+            if check_sources:
+                self.artifact_source_cut(proposal.artifact_plan, work_unit, expires_at)
+            elif self.clock() >= expires_at:
+                raise IntakeRefused("original artifact Program approval expired")
+            return
+        if self.intake is None or self.dependencies is None:
+            raise IntakeRefused("engineering producers unavailable")
         # Complete network/source/history reads before the final pure temporal cut.
         self._check_qualified_verification_order(proposal)
         reads = tuple(self.intake.reader.read(item.evidence.subject, item.declaration) for item in proposal.drafts)
@@ -681,8 +915,15 @@ class OrdinaryProgram:
             raise IntakeRefused("owner binding is invalid")
         if (
             self.verification.reference != self.policy.reference
-            or not self.verification.reviewer_required
-            or not {"paths", "structural", "commands"}.issubset(self.verification.checks)
+            or (proposal.artifact_plan is None) != (self.artifact_binding is None)
+            or (
+                self.artifact_binding is None
+                and (
+                    not self.verification.reviewer_required
+                    or not {"paths", "structural", "commands"}.issubset(self.verification.checks)
+                )
+            )
+            or (self.artifact_binding is not None and self.verification.checks[0] != "artifact_integrity")
             or "independent_review" in self.verification.checks
             or self.policy.work_budget is None
             or self.policy.project_budget is None
@@ -698,7 +939,8 @@ class OrdinaryProgram:
                 value is not None and (type(value) is not str or not value)
                 for value in (profile["provider"], profile["model"], profile["effort"])
             )
-            or self.execution_reference != "basic-harness-policy:" + digest(self.execution_profile)
+            or self.execution_reference != self._execution_reference()
+            or (self.artifact_binding is not None and profile["harness"] != "kilo-pull")
         ):
             raise IntakeRefused("execution profile binding is invalid")
         scope: dict[str, object] = {
@@ -719,6 +961,9 @@ class OrdinaryProgram:
             scope["qualified_work_bindings"] = [asdict(driver.binding) for driver in self.qualified_work]
         if proposal.qualified_drafts:
             scope["qualified_scm_bindings"] = [asdict(driver.binding) for driver in self.qualified_scm]
+        if self.artifact_binding is not None:
+            scope["artifact_binding"] = self.artifact_binding
+            scope["review_binding"] = None if self.review_binding is None else asdict(self.review_binding)
         return scope
 
     def approve(
@@ -738,19 +983,24 @@ class OrdinaryProgram:
             raise IntakeRefused("visible dependency scope must bind this exact owner decision")
         # The caller's expiry is an upper bound. Original producer evidence may
         # expire earlier; bind that bound into the boot-clock work envelope too.
+        if proposal.drafts and self.intake is None:
+            raise IntakeRefused("engineering baseline unavailable")
+        intake = cast(OrdinaryIntake, self.intake)
         expires_at = min(
-            expires_at,
-            *(item.evidence.observed_at + self.policy.freshness_seconds for item in proposal.drafts),
-            *(self.intake.baseline_age(item.evidence) + self.policy.freshness_seconds for item in proposal.drafts),
-            *(item.fresh_until for item in proposal.dependencies),
-            *(item.fresh_until for item in proposal.qualified_cuts),
-            *(item.cut.fresh_until for item in proposal.qualified_drafts),
-            *(item.cut.observed_at + self.policy.freshness_seconds for item in proposal.qualified_drafts),
-            *(item.source_fresh_until for item in proposal.qualified_drafts),
-            *(item.source_observed_at + self.policy.freshness_seconds for item in proposal.qualified_drafts),
-            *(item.baseline.observed_at + self.policy.freshness_seconds for item in proposal.qualified_drafts),
-            *(item.readiness.observed_at + self.policy.freshness_seconds for item in proposal.qualified_drafts),
-            *(item.readiness.fresh_until for item in proposal.qualified_drafts),
+            [
+                expires_at,
+                *(item.evidence.observed_at + self.policy.freshness_seconds for item in proposal.drafts),
+                *(intake.baseline_age(item.evidence) + self.policy.freshness_seconds for item in proposal.drafts),
+                *(item.fresh_until for item in proposal.dependencies),
+                *(item.fresh_until for item in proposal.qualified_cuts),
+                *(item.cut.fresh_until for item in proposal.qualified_drafts),
+                *(item.cut.observed_at + self.policy.freshness_seconds for item in proposal.qualified_drafts),
+                *(item.source_fresh_until for item in proposal.qualified_drafts),
+                *(item.source_observed_at + self.policy.freshness_seconds for item in proposal.qualified_drafts),
+                *(item.baseline.observed_at + self.policy.freshness_seconds for item in proposal.qualified_drafts),
+                *(item.readiness.observed_at + self.policy.freshness_seconds for item in proposal.qualified_drafts),
+                *(item.readiness.fresh_until for item in proposal.qualified_drafts),
+            ]
         )
         previous = self.store.find_program(proposal.program_id)
         if expected_revision is not None:
@@ -825,7 +1075,10 @@ class OrdinaryProgram:
         return OrdinaryApproval(proposal, self.policy.digest, decision_id, expires_at, program)
 
     def activate(self, approved: OrdinaryApproval) -> Program:
-        self.check(approved)
+        if approved.proposal.artifact_plan is None:
+            self.check(approved)
+        else:
+            self.check_artifact_approval(approved, check_sources=False)
         program = self.store.load(approved.program.program_id)
         if program.status.value in {"active", "completed"}:
             return program
@@ -835,12 +1088,18 @@ class OrdinaryProgram:
             ActivateProgram(program.revision, self.owner.actor_id),
         )
 
-    def recover(self, decision_id: str) -> OrdinaryApproval:
+    def recover(self, decision_id: str, *, reconcile_only: bool = False) -> OrdinaryApproval:
         """Read the exact installed decision without discovery or renewed authority."""
-        record = object_from(self.store.artifact(f"ordinary-program:approval:{decision_id}", "record"))
+        key = f"ordinary-program:approval:{decision_id}"
+        record = object_from(self.store.artifact(key, "record"))
         raw = self.store.artifact(f"ordinary-program:proposal:{record['proposal']}", "record")
         proposal = proposal_from(raw)
         program = self.store.load(proposal.program_id)
+        if reconcile_only and proposal.artifact_plan is not None and record["spec"] != program.spec.digest:
+            original = self.store.recorded_program_decision(key)
+            if original is None or original.program_id != program.program_id:
+                raise IntakeRefused("original artifact approval decision is unavailable")
+            program = original
         if (
             encode(proposal.payload) != raw
             or proposal.digest != record["proposal"]
@@ -854,7 +1113,9 @@ class OrdinaryProgram:
             )
         ):
             raise IntakeRefused("historical approval, current policy or specification differs")
-        return OrdinaryApproval(proposal, self.policy.digest, decision_id, cast(int, record["expires_at"]), program)
+        return OrdinaryApproval(
+            proposal, self.policy.digest, decision_id, cast(int, record["expires_at"]), program, reconcile_only
+        )
 
     def stop(self, approved: OrdinaryApproval, reason: str, *, expected_revision: int | None = None) -> None:
         if not reason.strip() or self.recover(approved.decision_id).proposal != approved.proposal:
@@ -871,6 +1132,20 @@ class OrdinaryProgram:
         )
 
     def check(self, approved: OrdinaryApproval) -> None:
+        self._check_approval(approved)
+
+    def check_artifact_approval(
+        self, approved: OrdinaryApproval, *, work_unit: str | None = None, check_sources: bool = True
+    ) -> None:
+        if approved.proposal.artifact_plan is None:
+            raise IntakeRefused("artifact approval required")
+        self._check_approval(approved, work_unit=work_unit, check_sources=check_sources)
+
+    def _check_approval(
+        self, approved: OrdinaryApproval, *, work_unit: str | None = None, check_sources: bool = True
+    ) -> None:
+        if approved.reconcile_only:
+            raise IntakeRefused("ordinary approval or current Program differs: receipt reconciliation only")
         key = f"ordinary-program:approval:{approved.decision_id}"
         if any(
             cut.obligation is not None and cut.obligation.decision_reference != approved.decision_id
@@ -881,6 +1156,7 @@ class OrdinaryProgram:
         def read(program: Program) -> None:
             if (
                 approved.policy_digest != self.policy.digest
+                or self.execution_reference != self._execution_reference()
                 or self.store.artifact(key, "record")
                 != encode(
                     {
@@ -895,7 +1171,7 @@ class OrdinaryProgram:
                 or program.spec.digest != approved.program.spec.digest
             ):
                 raise IntakeRefused("ordinary approval or current Program differs")
-            self.current(approved.proposal, approved.expires_at)
+            self.current(approved.proposal, approved.expires_at, work_unit=work_unit, check_sources=check_sources)
 
         captured, _, _ = self.store.program_read_cut(approved.program.program_id, read, self.clock)
         now = self.store.work_decision_time(captured.program_id)
@@ -916,12 +1192,26 @@ class OrdinaryProgram:
         workspace: OrdinaryWorkspace,
         worker: WorkOwnership,
         control: WorkOwnership,
-        reviewer: OrdinaryReviewer,
+        reviewer: OrdinaryReviewer | None,
     ) -> "OrdinaryWorkClient":
         if principal.role != "worker" or principal.actor_id not in self.policy.authority.delegated_actor_ids:
             raise IntakeRefused("host-authenticated delegated worker required")
-        if workspace.authority_deadline != approved.expires_at or reviewer.authority_deadline != approved.expires_at:
+        if (
+            workspace.authority_deadline != approved.expires_at
+            or (reviewer is not None and reviewer.authority_deadline != approved.expires_at)
+            or (reviewer is None and self.verification.reviewer_required)
+        ):
             raise IntakeRefused("original approval deadline must be bound into both concrete producer transports")
+        if approved.proposal.artifact_plan is not None and (
+            worker.mode is not HandoffMode.PULL
+            or control.mode is not HandoffMode.PULL
+            or getattr(workspace, "artifact_binding", None) != self.artifact_binding
+            or not worker.uses_store(self.store)
+            or not control.uses_store(self.store)
+            or (reviewer is not None and self.review_binding is None)
+            or (self.review_binding is not None and getattr(reviewer, "binding", None) != self.review_binding)
+        ):
+            raise IntakeRefused("exact tracker-free cooperative pull composition required; managed push unavailable")
         return OrdinaryWorkClient(self, approved, principal, workspace, worker, control, reviewer)
 
 
@@ -936,10 +1226,29 @@ class OrdinaryWorkClient:
         workspace: OrdinaryWorkspace,
         worker: WorkOwnership,
         control: WorkOwnership,
-        reviewer: OrdinaryReviewer,
+        reviewer: OrdinaryReviewer | None,
     ) -> None:
         self.application, self.approved, self.principal = application, approved, principal
         self.workspace, self.worker, self.control, self.reviewer = workspace, worker, control, reviewer
+
+    def _check_work(self, work_unit: str | None = None, *, check_sources: bool = True) -> None:
+        if self.approved.proposal.artifact_plan is None:
+            self.application.check(self.approved)
+        else:
+            if getattr(self.workspace, "artifact_binding", None) != self.application.artifact_binding:
+                raise IntakeRefused("configured artifact custody differs from approved scope")
+            self.application.check_artifact_approval(self.approved, work_unit=work_unit, check_sources=check_sources)
+
+    def _check_artifact_inputs(self, attempt: AttemptSpec) -> int | None:
+        plan = cast(ArtifactPlan, self.approved.proposal.artifact_plan)
+        self._check_work(check_sources=False)
+        facts = self.application.artifact_source_cut(
+            plan,
+            attempt.work_unit_id,
+            self.approved.expires_at,
+            after_reads=lambda: self.workspace.restore(attempt),
+        )
+        return self.application.artifact_source_fresh_until(facts)
 
     def request(
         self,
@@ -948,8 +1257,12 @@ class OrdinaryWorkClient:
         lease_seconds: int,
         remediation_of: str | None = None,
         expected_revision: int | None = None,
+        work_unit: str | None = None,
     ) -> OrdinaryHandoff:
         app, approved = self.application, self.approved
+        artifact_profile = approved.proposal.artifact_plan is not None
+        if work_unit is not None and not artifact_profile:
+            raise IntakeRefused("explicit WorkUnit selection is supported only for artifact Programs")
         if expected_revision is not None and (type(expected_revision) is not int or expected_revision < 0):
             raise IntakeRefused("caller expected revision is invalid")
         program = app.store.load(approved.program.program_id)
@@ -959,46 +1272,116 @@ class OrdinaryWorkClient:
         prior = next((item for item in program.attempts if item.attempt_id == attempt_id), None)
         saved_revision = None
         if prior is None:
-            app.check(approved)
+            self._check_work(check_sources=False)
             program = app.store.load(approved.program.program_id)
             if expected_revision is not None and expected_revision != program.revision:
                 raise IntakeRefused("caller expected revision is stale")
             ready = program.ready_work_units
+            if artifact_profile:
+                ready = tuple(
+                    unit
+                    for unit in ready
+                    if (work_unit is None or unit.id == work_unit)
+                    and not any(
+                        item.spec.work_unit_id == unit.id
+                        and item.spec.spec_digest == program.spec.digest
+                        and item.status.value == "finished"
+                        and app.store.find_artifact(f"rejection:{item.attempt_id}", "rejected-result") is None
+                        for item in program.attempts
+                    )
+                )
             if not ready:
                 raise IntakeRefused("no ready obligation in the approved Program")
-            unit_id = ready[0].work_unit_id
-            earlier = next((item for item in reversed(program.attempts) if item.spec.work_unit_id == unit_id), None)
+
+            def attempt_for(unit_id: str) -> AttemptSpec:
+                return AttemptSpec(
+                    attempt_id,
+                    program.program_id,
+                    unit_id,
+                    program.spec.revision,
+                    program.spec.digest,
+                    program.resolved_inputs(unit_id),
+                    workspace_reference=self.workspace.reference,
+                    context_reference=f"ordinary-proposal:{approved.proposal.digest}",
+                    allocation_reference=app.execution_reference,
+                    agent_definition_reference=app.execution_reference,
+                    remediation_of=remediation_of,
+                )
+
+            if artifact_profile and remediation_of is not None and work_unit is None:
+                ready = tuple(unit for unit in ready if unit.id == program.attempt(remediation_of).spec.work_unit_id)
+                if not ready:
+                    raise IntakeRefused("no ready obligation for exact remediation")
+            elif artifact_profile and work_unit is None:
+                attempted = {
+                    item.spec.work_unit_id for item in program.attempts if item.spec.spec_digest == program.spec.digest
+                }
+                ready = tuple(unit for unit in ready if unit.id not in attempted)
+                if not ready:
+                    raise IntakeRefused("no ready obligation without exact remediation lineage")
+            unit_id = ready[0].id
+            if artifact_profile:
+                plan = cast(ArtifactPlan, approved.proposal.artifact_plan)
+                for unit in ready:
+                    self._check_work(check_sources=False)
+                    probe = attempt_for(unit.id)
+                    try:
+                        app.artifact_source_cut(
+                            plan,
+                            unit.id,
+                            approved.expires_at,
+                            after_reads=lambda probe=probe: self.workspace.restore(probe),
+                        )
+                    except ValueError:
+                        self._check_work(check_sources=False)
+                        if unit is ready[-1]:
+                            raise
+                    else:
+                        unit_id = unit.id
+                        break
+            earlier = next(
+                (
+                    item
+                    for item in reversed(program.attempts)
+                    if item.spec.work_unit_id == unit_id
+                    and (not artifact_profile or item.spec.spec_digest == program.spec.digest)
+                ),
+                None,
+            )
             if earlier is not None and remediation_of != earlier.attempt_id:
                 raise IntakeRefused("a successor to rejected work must retain exact remediation lineage")
             if remediation_of is not None:
                 source = program.attempt(remediation_of)
                 rejection = app.store.find_artifact(f"rejection:{remediation_of}", "rejected-result")
-                if source.spec.work_unit_id != unit_id or rejection is None:
+                if (
+                    source.spec.work_unit_id != unit_id
+                    or rejection is None
+                    or (artifact_profile and source.spec.spec_digest != program.spec.digest)
+                ):
                     raise IntakeRefused("remediation must address the selected current obligation")
                 record = app.store.operation(f"rejection:{remediation_of}")
                 disposition = object_from(record.request_json.encode())["request"]
-                if cast(dict[str, object], disposition).get("product_review_status") not in {None, "changes_requested"}:
+                detail = cast(dict[str, object], disposition)
+                if detail.get("product_review_status") not in {
+                    None,
+                    "changes_requested",
+                    "absent",
+                } and not (
+                    artifact_profile
+                    and detail.get("product_review_status") == "approved"
+                    and self._artifact_recovery_reason(detail) is not None
+                ):
                     raise IntakeRefused(
                         "review uncertainty, comment or owner decision does not authorize automatic remediation"
                     )
-            attempt = AttemptSpec(
-                attempt_id,
-                program.program_id,
-                unit_id,
-                program.spec.revision,
-                program.spec.digest,
-                program.resolved_inputs(unit_id),
-                workspace_reference=self.workspace.reference,
-                context_reference=f"ordinary-proposal:{approved.proposal.digest}",
-                allocation_reference=app.execution_reference,
-                agent_definition_reference=app.execution_reference,
-                remediation_of=remediation_of,
-            )
+            attempt = attempt_for(unit_id)
             saved_revision = app.store.find_artifact(f"ordinary-client:{attempt_id}", "revision")
             revision = program.revision if saved_revision is None else int(saved_revision)
         else:
             attempt = prior.spec
-            if remediation_of != attempt.remediation_of:
+            if remediation_of != attempt.remediation_of or (
+                work_unit is not None and work_unit != attempt.work_unit_id
+            ):
                 raise IntakeRefused("historical request remediation identity differs")
             # Claim replay compares the original expected revision, not current HEAD.
             raw = app.store.artifact(f"ordinary-client:{attempt_id}", "revision")
@@ -1016,7 +1399,7 @@ class OrdinaryWorkClient:
         if prior is not None and prior.status.value == "prepared" and app.store.find_ordinary_preparation(claim):
             return OrdinaryHandoff(attempt, claim)  # Historical result only; no authority is renewed.
         if prior is None or prior.status.value == "prepared":
-            app.check(approved)
+            self._check_work(attempt.work_unit_id, check_sources=not artifact_profile)
             claim_revision = None if expected_revision is None else revision + 1
             self.worker.check_current(claim, expected_revision=claim_revision)
             subject = self.workspace.initialize(
@@ -1024,7 +1407,14 @@ class OrdinaryWorkClient:
             )
             if self.control.observe(claim) != subject:
                 raise IntakeRefused("prepared workspace changed before owner admission")
-            app.store.accept_ordinary_preparation(claim, app.owner.actor_id, subject, expected_revision=claim_revision)
+            fresh_until = self._check_artifact_inputs(attempt) if artifact_profile else None
+            app.store.accept_ordinary_preparation(
+                claim,
+                app.owner.actor_id,
+                subject,
+                expected_revision=claim_revision,
+                **({"evidence_fresh_until": fresh_until} if artifact_profile else {}),
+            )
         return OrdinaryHandoff(attempt, claim)
 
     def start(self, handoff: OrdinaryHandoff, *, expected_revision: int | None = None) -> int | None:
@@ -1034,9 +1424,17 @@ class OrdinaryWorkClient:
                 raise IntakeRefused("caller expected revision is invalid")
             if app.store.load(handoff.attempt.program_id).revision != expected_revision:
                 raise IntakeRefused("caller expected revision is stale")
-        app.check(self.approved)
+        self._check_work(check_sources=False)
+        if self.approved.proposal.artifact_plan is not None:
+            self._check_artifact_handoff(handoff)
+            self.worker.check_current(handoff.claim, expected_revision=expected_revision)
         self.control.observe(handoff.claim)
-        self.workspace.restore(handoff.attempt)
+        fresh_until = None
+        if self.approved.proposal.artifact_plan is not None:
+            fresh_until = self._check_artifact_inputs(handoff.attempt)
+            self.worker.check_current(handoff.claim, expected_revision=expected_revision)
+        else:
+            self.workspace.restore(handoff.attempt)
         if handoff.claim.mode is HandoffMode.MANAGED:
             self.worker.witness(handoff.claim, "start", expected_revision=expected_revision)
         program = app.store.load(handoff.attempt.program_id)
@@ -1047,6 +1445,7 @@ class OrdinaryWorkClient:
                 program.program_id,
                 f"ordinary-start:{handoff.attempt.attempt_id}",
                 StartAttempt(program.revision, self.principal.actor_id, handoff.attempt.attempt_id),
+                **({"evidence_fresh_until": fresh_until} if fresh_until is not None else {}),
             )
         return (
             self.control.dispatch(handoff.claim, handoff.claim.operation_id, lease_seconds=60)
@@ -1055,21 +1454,52 @@ class OrdinaryWorkClient:
         )
 
     def context(self, handoff: OrdinaryHandoff) -> bytes:
-        self.application.check(self.approved)
+        self._check_work(handoff.attempt.work_unit_id)
         self.worker.observe(handoff.claim)
+        if self.approved.proposal.artifact_plan is not None:
+            self._check_artifact_handoff(handoff)
+            self.worker.check_current(handoff.claim)
+            self.workspace.restore(handoff.attempt)
         remediation = handoff.attempt.remediation_of
         remediation_data: dict[str, object] | None = None
         if remediation is not None:
-            review_operation_id, findings = remediation_context(self.application.store, remediation)
-            if not findings:
+            store = self.application.store
+            key = f"rejection:{remediation}"
+            raw = store.artifact(key, "rejected-result")
+            result = object_from(raw)
+            review_operation_id, findings = remediation_context(store, remediation)
+            reason = None
+            if self.approved.proposal.artifact_plan is not None:
+                record = store.operation(key)
+                detail = object_from(encode(object_from(record.request_json.encode())["request"]))
+                original = store.load(handoff.attempt.program_id).attempt(remediation).spec
+                subject = object_from(encode(result["subject"]))
+                recovery = self._artifact_recovery_reason(detail)
+                if recovery is not None:
+                    if (
+                        original.work_unit_id != handoff.attempt.work_unit_id
+                        or original.spec_digest != handoff.attempt.spec_digest
+                        or record.effect_key != key
+                        or detail.get("manifest") != "sha256:" + digest(raw)
+                        or subject.get("attempt_digest") != original.digest
+                        or subject.get("spec_digest") != original.spec_digest
+                        or (review_operation_id is None) != (detail.get("product_review_status") is None)
+                    ):
+                        raise IntakeRefused("recovery disposition differs from the original Attempt")
+                    if detail.get("product_review_status") == "absent" and review_operation_id is not None:
+                        review = store.operation(review_operation_id)
+                        review_request = object_from(encode(object_from(review.request_json.encode())["request"]))
+                        if review.status != "rejected" or review_request.get("subject") != subject:
+                            raise IntakeRefused("review absence differs from the original subject")
+                    reason = recovery
+            if not findings and reason is None:
                 raise IntakeRefused("substantive original remediation findings are unavailable")
             remediation_data = {
                 "attempt": remediation,
-                "rejection": object_from(
-                    self.application.store.artifact(f"rejection:{remediation}", "rejected-result")
-                ),
+                "rejection": result,
                 "review_operation_id": review_operation_id,
                 "findings": findings,
+                **({} if reason is None else {"recovery_reason": reason}),
             }
         return encode(
             {
@@ -1089,7 +1519,7 @@ class OrdinaryWorkClient:
     def renew(
         self, command_key: str, handoff: OrdinaryHandoff, *, lease_seconds: int, expected_revision: int | None = None
     ) -> int:
-        self.application.check(self.approved)
+        self._check_work(handoff.attempt.work_unit_id)
         return self.worker.renew(
             command_key, handoff.claim, lease_seconds=lease_seconds, expected_revision=expected_revision
         )
@@ -1098,7 +1528,7 @@ class OrdinaryWorkClient:
         self, handoff: OrdinaryHandoff, receipt: str | None = None, *, expected_revision: int | None = None
     ) -> None:
         if handoff.claim.mode is HandoffMode.PULL:
-            self.application.check(self.approved)
+            self._check_work(check_sources=False)
             if receipt is None:
                 raise IntakeRefused("explicit authenticated cooperative quiescence receipt required")
             self.worker.quiesce(handoff.claim, receipt, expected_revision=expected_revision)
@@ -1110,8 +1540,284 @@ class OrdinaryWorkClient:
     def report(
         self, handoff: OrdinaryHandoff, *, cooperative_receipt: str | None = None, expected_revision: int | None = None
     ) -> str:
+        if self.approved.proposal.artifact_plan is not None:
+            self.worker.authenticate_report(handoff.claim, self.principal)
+        return self._report(handoff, cooperative_receipt=cooperative_receipt, expected_revision=expected_revision)
+
+    def _check_artifact_handoff(self, handoff: OrdinaryHandoff) -> None:
+        attempt, claim = handoff.attempt, handoff.claim
+        if (
+            attempt != claim.attempt
+            or claim.mode is not HandoffMode.PULL
+            or attempt.program_id != self.approved.program.program_id
+            or attempt.spec_digest != self.approved.program.spec.digest
+            or attempt.workspace_reference != self.workspace.reference
+            or self.application.store.load(attempt.program_id).attempt(attempt.attempt_id).spec != attempt
+            or not self.application.store.find_ordinary_preparation(claim)
+        ):
+            raise IntakeRefused("exact artifact Program Attempt and cooperative claim required")
+
+    def read_artifact_input(self, handoff: OrdinaryHandoff, name: str) -> bytes | DriverFact:
+        plan = self.approved.proposal.artifact_plan
+        if plan is None:
+            raise IntakeRefused("artifact input resolution requires the tracker-free profile")
+        self._check_artifact_handoff(handoff)
+        self._check_work(check_sources=False)
+        self.worker.check_current(handoff.claim)
+        source = dict(plan.sources).get(name)
+        if source is not None and any(
+            item.name == name and item.reference == source.reference for item in handoff.attempt.effective_inputs
+        ):
+            value = self.application.artifact_source_cut(
+                plan,
+                handoff.attempt.work_unit_id,
+                self.approved.expires_at,
+                after_reads=lambda: self.workspace.restore(handoff.attempt),
+            )[name]
+        else:
+            data: bytes | None = None
+
+            def read_predecessor() -> None:
+                nonlocal data
+                data = cast(ArtifactWorkspace, self.workspace).read_artifact_input(handoff.attempt, name)
+
+            self.application.artifact_source_cut(
+                plan, handoff.attempt.work_unit_id, self.approved.expires_at, after_reads=read_predecessor
+            )
+            if data is None:
+                raise IntakeRefused("exact predecessor bytes unavailable")
+            value = data
+        self.worker.check_current(handoff.claim)
+        return value
+
+    def pending_artifact(self, handoff: OrdinaryHandoff) -> bytes:
+        self._check_artifact_handoff(handoff)
+        return self.application.store.artifact(handoff.claim.operation_id, "pending-owner-candidate")
+
+    def decide_artifact(
+        self,
+        owner: Principal,
+        handoff: OrdinaryHandoff,
+        decision: OwnerCandidateDecision,
+    ) -> str:
+        app, attempt = self.application, handoff.attempt
+        if (
+            owner != app.owner
+            or owner.role != "owner"
+            or self.approved.proposal.artifact_plan is None
+            or type(decision) is not OwnerCandidateDecision
+            or type(decision.key) is not str
+            or not TOKEN.fullmatch(decision.key)
+            or type(decision.expected_revision) is not int
+            or type(decision.pending) is not str
+            or not SHA256.fullmatch(decision.pending)
+            or type(decision.accept) is not bool
+            or type(decision.reason) is not str
+            or not decision.reason.strip()
+            or len(decision.reason) > 4096
+        ):
+            raise IntakeRefused("authenticated owner and bounded exact artifact decision required")
+        self._check_artifact_handoff(handoff)
+        if digest(self.pending_artifact(handoff)) != decision.pending:
+            raise IntakeRefused("owner decision differs from the original pending candidate")
+        for kind, result in (("acceptance", "accepted"), ("rejection", "rejected")):
+            prior = app.store.find_operation(f"{kind}:{attempt.attempt_id}")
+            if prior is not None:
+                request = cast(dict[str, object], object_from(prior.request_json.encode())["request"])
+                if request.get("owner_decision") != {"version": 1, "owner": owner.actor_id, **asdict(decision)}:
+                    raise IntakeRefused("historical artifact decision is immutable")
+                return result
+        if not decision.accept:
+            self._check_work(check_sources=False)
+            return reject_pending_candidate(app.store, handoff.claim, app.verification, decision)
+        return self._report(handoff, expected_revision=decision.expected_revision, owner_decision=decision)
+
+    @staticmethod
+    def _artifact_recovery_reason(detail: dict[str, object]) -> str | None:
+        status, reason = detail.get("product_review_status"), detail.get("reason")
+        if status == "approved" and reason == "exact reviewed artifact custody lost":
+            return "exact reviewed artifact custody lost"
+        if status == "approved" and reason == "verification failed; bounded run paused":
+            return "verification failed despite independent review approval"
+        if status is None and reason == "exact artifact custody invalidated":
+            return "exact artifact custody invalidated"
+        if status in {None, "approved"} and reason == "exact artifact claim elapsed before disposition":
+            return "exact artifact claim elapsed before disposition"
+        if status == "absent" and reason == "original review delivery authoritatively absent; no automatic resend":
+            return "original review delivery authoritatively absent; no automatic resend"
+        return None
+
+    def _recover_artifact_review(self, handoff: OrdinaryHandoff, program: Program) -> str | None:
+        """Reconcile the original review before asking live producers for evidence again."""
+        app, attempt = self.application, handoff.attempt
+        superseded = program.spec.digest != attempt.spec_digest
+        if getattr(self.workspace, "artifact_binding", None) != app.artifact_binding:
+            raise IntakeRefused("configured artifact custody differs from approved scope")
+        retained = cast(ArtifactWorkspace, self.workspace).retained_candidate(attempt, handoff.claim)
+        if retained is None:
+            return None
+        candidate, custody_manifest = retained
+        result = CandidateResult(
+            f"candidate:{attempt.attempt_id}",
+            candidate,
+            tuple((item.path, item.path) for item in candidate.artifacts.artifacts),
+        )
+        request = candidate_review_request(program, result, app.verification, custody=custody_manifest)
+        rejection = f"rejection:{attempt.attempt_id}"
+        prior = app.store.find_operation(rejection)
+        payload = None if prior is None else object_from(encode(object_from(prior.request_json.encode())["request"]))
+        operation = app.store.find_operation(product_review_operation_id(request))
+        recovered = None
+        if operation is not None and operation.attempts:
+            if self.reviewer is None or app.review_binding is None:
+                raise IntakeRefused("review recovery requires the original approved producer binding")
+            recovered = dispatch_product_review(
+                app.store,
+                request,
+                self.reviewer,
+                now=app.store.work_decision_time(attempt.program_id),
+                producer_binding=app.review_binding,
+                reconcile_only=True,
+            )
+        status = None if recovered is None else recovered.status
+        if status is ProductReviewStatus.UNKNOWN:
+            return "review_unknown"
+
+        def settle_checks(*, retire: bool) -> bool:
+            if retire and operation is not None and operation.status == "intent" and not operation.attempts:
+                app.store.record_work_settlement(
+                    operation.operation_id, "exact-review-never-dispatched", expected_fence=0
+                )
+            return BudgetedChecks.settle_retained(
+                app.store, attempt.attempt_id, request.subject, app.verification.checks, retire_undispatched=retire
+            )
+
+        if superseded:
+            if not settle_checks(retire=True):
+                return "verification_unknown"
+            return "review_settled" if recovered is not None else "superseded"
+        try:
+            app.store.check_work_authority(attempt.program_id)
+        except ValueError:
+            if not settle_checks(retire=True):
+                return "verification_unknown"
+            return "review_settled" if recovered is not None else "authority_ended"
+        if not settle_checks(retire=False):
+            return "verification_unknown"
+        if self.approved.reconcile_only:
+            return "review_settled" if recovered is not None else None
+        self._check_work(check_sources=False)
+        review_id = None if recovered is None else recovered.operation.operation_id
+        if payload is not None:
+            reference = payload.get("manifest")
+            if (
+                prior is None
+                or prior.effect_key != rejection
+                or "owner_decision" in payload
+                or payload.get("review_operation_id") != review_id
+                or payload.get("product_review_status") != status
+                or not isinstance(reference, str)
+                or not re.fullmatch(r"sha256:[0-9a-f]{64}", reference)
+            ):
+                raise IntakeRefused("retained rejection differs from the original disposition")
+            data = app.store.artifact(handoff.claim.operation_id, "verification:" + reference[7:])
+            original = object_from(data)
+            if original.get("subject") != object_from(manifest_bytes(asdict(request.subject))) or original.get(
+                "candidate"
+            ) != object_from(manifest_bytes(asdict(result))):
+                raise IntakeRefused("retained verification differs from the rejected subject")
+            app.store.commit_artifact_rejection(handoff.claim, program.revision, rejection, payload, data)
+            return self._rejection_status(status)
+        try:
+            custody_lost = status in {None, ProductReviewStatus.APPROVED} and (
+                program.attempt(attempt.attempt_id).status.value in {"executing", "finished"}
+                and cast(ArtifactWorkspace, self.workspace).retained_output_lost(attempt, handoff.claim)
+            )
+        except IntakeRefused:
+            if recovered is not None:
+                return "review_settled"  # No candidate disposition from unavailable custody.
+            raise
+        claim_elapsed = False
+        if not custody_lost and status in {None, ProductReviewStatus.APPROVED} and prior is None:
+            try:
+                self.worker.check_current(handoff.claim)
+            except ValueError as error:
+                if str(error) == "work claim expired; resources remain quarantined":
+                    claim_elapsed = True
+                else:
+                    raise
+        retire = custody_lost or claim_elapsed
+        if not retire and status in {None, ProductReviewStatus.APPROVED}:
+            return None
+        if retire:
+            settle_checks(retire=True)
+        receipt = None if recovered is None else recovered.receipt
+        if receipt is not None and receipt.reviewer_id not in app.policy.evidence_producers:
+            raise IntakeRefused("recovered rejection lacks its approved review receipt")
+        data = manifest_bytes(
+            asdict(RejectedResult(result, request.subject, (), () if receipt is None else receipt.findings))
+        )
+        reason = (
+            ("exact artifact custody invalidated" if status is None else "exact reviewed artifact custody lost")
+            if custody_lost
+            else "exact artifact claim elapsed before disposition"
+            if claim_elapsed
+            else "original exact review requests changes"
+            if status is ProductReviewStatus.CHANGES_REQUESTED
+            else "original review delivery authoritatively absent; no automatic resend"
+            if status is ProductReviewStatus.ABSENT
+            else "original exact review disposition"
+        )
+        app.store.commit_artifact_rejection(
+            handoff.claim,
+            program.revision,
+            rejection,
+            {
+                "manifest": "sha256:" + digest(data),
+                "product_review_status": status,
+                "reason": reason,
+                "review_operation_id": review_id,
+            },
+            data,
+        )
+        return self._rejection_status(status)
+
+    @staticmethod
+    def _rejection_status(status: ProductReviewStatus | None) -> str:
+        if status is ProductReviewStatus.ABSENT:
+            return "review_absent"
+        if status in {
+            ProductReviewStatus.OWNER_DECISION_NEEDED,
+            ProductReviewStatus.COMMENT,
+            ProductReviewStatus.INVALID,
+        }:
+            return cast(ProductReviewStatus, status).value
+        return "rejected"
+
+    def _report(
+        self,
+        handoff: OrdinaryHandoff,
+        *,
+        cooperative_receipt: str | None = None,
+        expected_revision: int | None = None,
+        owner_decision: OwnerCandidateDecision | None = None,
+    ) -> str:
         app, attempt, claim = self.application, handoff.attempt, handoff.claim
+        plan = self.approved.proposal.artifact_plan
+        if plan is not None:
+            self._check_artifact_handoff(handoff)
         historical = app.store.load(attempt.program_id)
+        if plan is not None and historical.spec.digest != attempt.spec_digest:
+            if owner_decision is not None:
+                raise IntakeRefused("ordinary approval or current Program differs")
+            if cooperative_receipt is not None or (
+                expected_revision is not None and historical.revision != expected_revision
+            ):
+                raise IntakeRefused("superseded approval permits receipt reconciliation only")
+            outcome = self._recover_artifact_review(handoff, historical)
+            if outcome is None:
+                raise IntakeRefused("superseded artifact approval has no dispatched review to reconcile")
+            return outcome
         state = historical.state(attempt.work_unit_id)
         if historical.spec.digest == attempt.spec_digest and any(
             fact.reference_id == state.satisfaction_id and fact.source_attempt_id == attempt.attempt_id
@@ -1129,7 +1835,11 @@ class OrdinaryWorkClient:
                 claim.attempt != attempt
                 or historical.spec.digest != attempt.spec_digest
                 or record.operation_id != rejection_id
-                or record.effect_key != rejection_id
+                or (
+                    not record.effect_key.startswith("artifact-owner-decision:")
+                    if plan is not None and request.get("owner_decision") is not None
+                    else record.effect_key != rejection_id
+                )
                 or request.get("manifest") != "sha256:" + digest(rejected)
                 or type(subject) is not dict
                 or cast(dict[str, object], subject).get("attempt_digest") != attempt.digest
@@ -1137,12 +1847,29 @@ class OrdinaryWorkClient:
             ):
                 raise IntakeRefused("retained rejection differs from the original exact Attempt")
             status = request.get("product_review_status")
+            if status == "absent":
+                return "review_absent"
             if status in {"owner_decision_needed", "comment", "invalid"}:
                 return cast(str, status)
+            if plan is not None and status == "approved" and self._artifact_recovery_reason(request) is not None:
+                remediation_context(
+                    app.store, attempt.attempt_id
+                )  # Verify the retained receipt, not the live producer.
+                return "rejected"
             if status not in {None, "changes_requested"}:
                 raise IntakeRefused("retained rejection has an unsupported review status")
             return "rejected"  # Historical read only; no fresh evidence or authority.
-        app.check(self.approved)
+        if plan is not None:
+            if expected_revision is not None and historical.revision != expected_revision:
+                raise IntakeRefused("caller expected revision is stale")
+            if owner_decision is None:
+                if app.store.find_artifact(claim.operation_id, "pending-owner-candidate") is not None:
+                    self._check_work(check_sources=False)
+                    return "awaiting_owner_acceptance"  # A worker report cannot disposition an owner-pending candidate.
+                recovery = self._recover_artifact_review(handoff, historical)
+                if recovery is not None:
+                    return recovery
+        self._check_work(attempt.work_unit_id)
         if expected_revision is not None and app.store.load(attempt.program_id).revision != expected_revision:
             raise IntakeRefused("caller expected revision is stale")
         if cooperative_receipt is not None:
@@ -1151,11 +1878,18 @@ class OrdinaryWorkClient:
         # worker report cannot silently attribute manual edits to its runtime.
         submitted = app.store.find_artifact(claim.operation_id, "ownership-candidate")
         if submitted is None:
-            self.worker.submit(claim, expected_revision=expected_revision)
+            validate: Callable[[bytes], None] | None = (
+                None
+                if plan is None
+                else lambda snapshot: cast(ArtifactWorkspace, self.workspace).validate_submission(attempt, snapshot)
+            )
+            self.worker.submit(claim, expected_revision=expected_revision, validate=validate)
         elif self.worker.observe(claim) != digest(submitted):
             raise IntakeRefused("workspace differs from the original submitted candidate")
         self.workspace.restore(attempt)
         candidate, collection = self.workspace.collect(attempt, claim)
+        if isinstance(collection, ExternalCollection) != (plan is not None):
+            raise IntakeRefused("collected evidence arm differs from approved Program profile")
         program = app.store.load(attempt.program_id)
         if expected_revision is not None and program.revision != expected_revision:
             raise IntakeRefused("caller expected revision changed during candidate collection")
@@ -1166,7 +1900,12 @@ class OrdinaryWorkClient:
                 FinishAttempt(program.revision, self.principal.actor_id, attempt.attempt_id),
             )
 
-        if submitted is not None and app.verification.reviewer_required:
+        if (
+            isinstance(collection, Collection)
+            and submitted is not None
+            and app.verification.reviewer_required
+            and self.reviewer is not None
+        ):
             result = CandidateResult(
                 f"candidate:{attempt.attempt_id}",
                 candidate,
@@ -1174,22 +1913,7 @@ class OrdinaryWorkClient:
                     (name, "candidate.patch") for name in sorted(program.spec.work_unit(attempt.work_unit_id).outputs)
                 ),
             )
-            subject = EvidenceSubject(
-                result.digest,
-                attempt.digest,
-                program.spec.digest,
-                app.verification.reference.digest,
-                collection.repository,
-                collection.base,
-                collection.head,
-            )
-            request = ProductReviewRequest(
-                result,
-                subject,
-                attempt.attempt_id,
-                program.attempt(attempt.attempt_id).actor_id,
-                app.verification.reference,
-            )
+            request = candidate_review_request(program, result, app.verification, git=collection)
             operation_id = product_review_operation_id(request)
             operations = app.store.operations(operation_id)
             if (
@@ -1207,13 +1931,28 @@ class OrdinaryWorkClient:
                     self.reviewer,
                     now=app.store.work_decision_time(attempt.program_id),
                     delivery=no_new_prompt,
+                    producer_binding=app.review_binding,
                 )
                 if recovered.status is ProductReviewStatus.UNKNOWN:
                     return "review_unknown"
 
-        def current() -> None:
+        def current() -> int | None:
+            if isinstance(collection, ExternalCollection):
+                self._check_work(check_sources=False)
+                artifact_plan = cast(ArtifactPlan, plan)
+                external = collection
+
+                def recheck_custody() -> None:
+                    self.control.candidate_subject(claim)
+                    cast(ArtifactWorkspace, self.workspace).recheck_collection(attempt, external)
+
+                facts = app.artifact_source_cut(
+                    artifact_plan, attempt.work_unit_id, self.approved.expires_at, after_reads=recheck_custody
+                )
+                return app.artifact_source_fresh_until(facts)
             app.check(self.approved)
             self.control.candidate_subject(claim)
+            return None
 
         guard = (
             nullcontext()
@@ -1233,7 +1972,13 @@ class OrdinaryWorkClient:
                 artifact_path="candidate.patch",
                 product_reviewer=self.reviewer,
                 deadline=self.approved.expires_at,
+                owner_required=plan is not None
+                and next(stage.owner_acceptance for stage in plan.stages if stage.unit == attempt.work_unit_id),
+                owner_decision=owner_decision,
+                external_producers=None if plan is None else app.policy.evidence_producers,
+                review_producer_binding=app.review_binding,
                 current_subject=current,
                 review_delivery=lambda operation, lease: self.control.dispatch(claim, operation, lease_seconds=lease),
-                admitted_checks=collection.checks,
+                admitted_checks=collection.checks if isinstance(collection, Collection) else None,
+                artifact_claim=None if plan is None else claim,
             )

@@ -607,6 +607,69 @@ not live-server version/permission attestation or final #60 matrix acceptance. N
 work/review/CI mutations not exposed by these roles remain unavailable; legacy conditional Git/AGit
 effects continue only through their existing authorization path.
 
+## Tracker-Free Artifact Programs
+
+[#141's approved scope](https://forgejo.creatidy.com/Creatidy/creatidy-kernel/issues/141#issuecomment-24088)
+extends the same Ordinary SDK to explicitly owner-selected non-code work. Use
+`OrdinaryProgram.propose_artifacts` with an `ArtifactPlan`: finite named stages, exact source
+subjects, predecessor inputs, named outputs and the per-stage owner gate. Bind the configured
+artifact workspace, trusted check producers, optional cold reviewer, and the original finite
+owner policy before approval. No tracker, Git, PR or CI is needed for this profile. It supports
+cooperative pull only; managed push, repository synchronization and artifact publication or
+production are not part of this profile. The engineering profile still requires its original checks.
+
+The local adapter reads externally finalized, single-link, non-writable regular objects at
+`sha256/<digest>` under a configured authorized root. It verifies size, SHA-256, access and object
+identity, refuses symlinks, aliases and replacement, and returns the same verified bytes to the
+trusted consumer. The bound is 32 named objects and 64 MiB total per candidate. The manifest
+checks every named member; it does not treat an opaque archive as a verified member list. The
+descriptor-only owned workspace and Kernel store retain small manifests, receipts and provenance,
+not copies of the payloads. This is not a storage service: an external custodian controls production,
+finalization, permissions, retention, and identity continuity. A local digest and read check do not
+prove future availability or physical immutability against a privileged custodian. Use an owner-controlled
+local mount and disjoint workspace; this is not hostile-worker, mount or credential isolation.
+
+Local custody requires an explicit `digest_prefixes` tuple of lowercase SHA-256 prefixes; `("",)`
+explicitly scopes approval to the entire configured root. The adapter requires both a matching
+prefix and current host permission, then verifies the descriptor and bytes independently. Configure
+the tuple as the maximum approved scope, not as a replacement for the live access check. Changing
+that scope requires a new approval; earlier unscoped profiles are historical evidence only.
+
+Read required source data and predecessor bytes via `OrdinaryWorkClient.read_artifact_input`, not by
+dereferencing a mutable alias. This profile supports the existing `LocalDocumentKnowledge` v1 file
+snapshot contract: the pinned digest must match the currently authorized live path. Producers that
+can return a historical revision without proving it is still applicable are not supported here.
+Applicable Knowledge reads finish before final predecessor custody checks for preparation, start and
+byte delivery. This is not an atomic cut across producers. A candidate must submit exact descriptor metadata and an
+authenticated cooperative settlement receipt. Normal workspace attribution/reconciliation still applies.
+After trusted verification and any required independent review, a gated stage remains pending until
+`decide_artifact` receives an authenticated owner decision bound to the pending-record digest and the
+current Program revision. Exact command replay is historical. A rejection permits only separately
+budgeted remediation under the original scope, after settled resources are released. Changes to method,
+source or policy need fresh Program approval; changing the original work envelope is not a retry.
+Unavailable custody or context blocks further authority for the affected work, not the historical record.
+An already-dispatched review can reconcile its original receipt independently of current artifact
+availability. An exact recovered `REQUEST_CHANGES` records rejection and findings without reading the
+rejected payload; acceptance and successor inputs still require live custody. The artifact execution profile
+binds the approved producer set. Older profile references remain historical, not authority for new work.
+Receipt recovery does not resend the review or accept an unavailable result. An authoritative
+absence report closes the original review without approval, allowing owner release of already-settled resources
+and bounded, explicitly linked remediation; an unknown review still blocks both. An unavailable custody
+directory does not prove exact object loss. A dispatched check with no retained result is not rerun;
+the local callback cannot recover a lost reply. Without an exact trusted settlement witness, conflicting
+resources remain fenced. A witness can settle an effect but cannot supply passing evidence. An expired lease is
+not settlement; hidden inference or owner attention is not reported as zero. After an amendment,
+`recover(decision_id, reconcile_only=True)` can reopen the original artifact approval for its existing review
+receipt. It does not restore authorization to submit, dispatch or accept under that approval.
+For cold receipt recovery during a custody or Knowledge outage, the trusted host can retain the original
+`root_identity` and, for custody, `namespace_identity` and pass them back at composition. The pins reconstruct
+the original binding. All live reads still verify actual identities, and receipt-only recovery does not accept work.
+
+SQLite schema 8 fences earlier readers before authority. Existing history, Git verification,
+proposal and acceptance encodings are unchanged. Upgrade publishes a verified backup before its
+schema transaction; a backup preserves local evidence, not externally custodied bytes. The shipped
+installed-package tests cover synthetic offline reception and do not claim live interoperability.
+
 ## Local Owner-Served State
 
 For a running trusted-local controller, construct `OwnerProjection` with its existing

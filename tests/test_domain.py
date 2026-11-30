@@ -686,6 +686,27 @@ def test_new_predecessor_output_reference_invalidates_old_child_acceptance() -> 
     assert tuple(item.reference_id for item in replaced.satisfactions) == ("s1", "s-child", "s2")
 
 
+def test_amended_order_only_predecessor_requires_fresh_child_acceptance() -> None:
+    first = unit("first", outputs=frozenset({"first-output"}))
+    second = unit("second", dependencies=("first",))
+    program = active(graph_spec(work_units=(first, second), initial_inputs=()))
+    program = satisfied(finished(program))
+    program = satisfied(finished(program, "second", "a2"), "second", "a2", "s-child")
+    assert program.attempt("a2").spec.effective_inputs == ()
+    assert program.state("second").satisfaction_id == "s-child"
+
+    changed = unit("first", obligation="amended predecessor method", outputs=first.outputs)
+    amended = amend(program, work_units=(changed, second))
+    assert amended.state("second").status is WorkUnitStatus.PENDING
+
+    replaced = satisfied(finished(amended, "first", "a3"), "first", "a3", "s-new")
+    assert replaced.state("first").satisfaction_id == "s-new"
+    assert replaced.resolved_inputs("second") == ()
+    assert replaced.state("second").status is WorkUnitStatus.READY
+    assert replaced.state("second").satisfaction_id is None
+    assert tuple(item.reference_id for item in replaced.satisfactions) == ("s1", "s-child", "s-new")
+
+
 def test_older_spec_satisfaction_can_be_admitted_when_its_subject_still_applies() -> None:
     done = finished(active())
     historical = satisfaction(done, "first", "s1", "a1")

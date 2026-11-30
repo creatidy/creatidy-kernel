@@ -22,6 +22,7 @@ class LocalDocumentKnowledge:
         *,
         max_bytes: int = 1_000_000,
         ttl: int = 30,
+        root_identity: tuple[int, int] | None = None,
     ) -> None:
         if (binding.family, binding.implementation, binding.api_version) != (
             "knowledge",
@@ -45,6 +46,15 @@ class LocalDocumentKnowledge:
         self.binding, self.root, self.clock, self.authorize = binding, root, clock, authorize
         self.max_bytes, self.ttl = max_bytes, ttl
         self._configuration = (binding, root, max_bytes, ttl, authorize)
+        if root_identity is not None:
+            if (
+                type(root_identity) is not tuple
+                or len(root_identity) != 2
+                or any(type(part) is not int or part < 0 for part in root_identity)
+            ):
+                raise ValueError("invalid original local source root identity")
+            self.root_identity = root_identity
+            return
         descriptors: list[int] = []
         try:
             descriptor = self._root(descriptors)
@@ -65,6 +75,15 @@ class LocalDocumentKnowledge:
     @staticmethod
     def _identity(info: os.stat_result) -> tuple[int, ...]:
         return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_mode, info.st_nlink)
+
+    @property
+    def scope_reference(self) -> str:
+        """Bind the read envelope without publishing its root path."""
+        _, root, max_bytes, ttl, _ = self._configuration
+        device, inode = self.root_identity
+        return hashlib.sha256(
+            f"file-scope-v2:{device}:{inode}:{max_bytes}:{ttl}:".encode() + os.fsencode(root)
+        ).hexdigest()
 
     def snapshot(self, key: str) -> DriverFact:
         return self._read(key, None)

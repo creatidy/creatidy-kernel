@@ -38,6 +38,13 @@ unnecessary prompt bodies. Local retention/export is owner-controlled; deletion 
 must not leave an active Program falsely claiming complete evidence. Cryptographic tamper-proofing
 against the machine owner is not promised.
 
+For the bounded profile in ADR 0012, Kernel retains versioned external artifact descriptors and
+custody evidence, not the payload. The external custodian is responsible for retention. Check the
+exact authorized object, version, integrity and availability at acceptance and again before
+dependent use. Missing or uncertain evidence refuses acceptance; confirmed invalidity of a settled,
+unaccepted candidate may permit bounded, explicitly linked remediation, not another dispatch of an
+unresolved effect. Historical records remain evidence rather than proof of current availability.
+
 ## External Operations
 
 Kernel cannot atomically commit with a forge or runtime. Every consequential external action has a

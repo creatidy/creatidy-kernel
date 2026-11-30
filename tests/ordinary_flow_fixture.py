@@ -1530,6 +1530,7 @@ print("Done")
                 store.close()
                 store = owners.enter_context(SQLiteProgramStore(root / "state.db", boot_clock=boot_clock))
                 app.store = store
+                assert app.intake is not None
                 app.intake.store = store
                 reader.store = store
                 approved = app.recover("host-decision")

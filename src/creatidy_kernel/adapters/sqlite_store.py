@@ -51,6 +51,7 @@ from creatidy_kernel.core.domain import (
     StartAttempt,
     WorkUnitStatus,
 )
+from creatidy_kernel.core.intake import object_from
 from creatidy_kernel.core.outcomes import Provenance, UsageObservation
 from creatidy_kernel.core.ownership import (
     COOPERATIVE_PROFILE,
@@ -64,7 +65,7 @@ from creatidy_kernel.core.served import APPROVAL_REVISION_REFUSAL, command_prefi
 from creatidy_kernel.core.work_budget import COUNT_ONLY_WORK, BudgetRefused, WorkBudgetPolicy, WorkKind
 from creatidy_kernel.ports.program_store import OperationRecord, ProgramReadChanged
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 _APPLICATION_ID = 0x43544B31
 _DEFAULT_BUSY_TIMEOUT_MS = 5_000
 _LOCAL_FILESYSTEMS = {
@@ -421,8 +422,10 @@ class SQLiteProgramStore:
                 raise ProgramReadChanged("final store read cut changed during a callback")
             return program, value, now
 
-    def admit(self, program_id: str, command_key: str, command: DomainCommandType) -> Program:
-        return self._admit(program_id, command_key, command, intent=None)
+    def admit(
+        self, program_id: str, command_key: str, command: DomainCommandType, *, evidence_fresh_until: int | None = None
+    ) -> Program:
+        return self._admit(program_id, command_key, command, intent=None, evidence_fresh_until=evidence_fresh_until)
 
     def admit_with_intent(
         self,
@@ -432,13 +435,21 @@ class SQLiteProgramStore:
         operation_id: str,
         effect_key: str,
         request: dict[str, object],
+        *,
+        evidence_fresh_until: int | None = None,
     ) -> Program:
         """Atomically admit a K1 decision and its K2B logical effect/outbox."""
         self._validate_command_key(operation_id)
         self._validate_command_key(effect_key)
         if type(request) is not dict:
             raise TypeError("request must be a JSON object")
-        return self._admit(program_id, command_key, command, intent=(operation_id, effect_key, request))
+        return self._admit(
+            program_id,
+            command_key,
+            command,
+            intent=(operation_id, effect_key, request),
+            evidence_fresh_until=evidence_fresh_until,
+        )
 
     def _admit(
         self,
@@ -446,6 +457,8 @@ class SQLiteProgramStore:
         command_key: str,
         command: DomainCommandType,
         intent: tuple[str, str, dict[str, object]] | None,
+        *,
+        evidence_fresh_until: int | None = None,
     ) -> Program:
         self._assert_writer_thread()
         references: tuple[str | None, ...] | None = None
@@ -466,7 +479,9 @@ class SQLiteProgramStore:
             ):
                 subjects = (self._attempt_work_claim(program_id, attempt_id),)
         with self._gate, self._workspace_cut(references, subjects=subjects) as readings, self._transaction(readings):
-            return self._admit_decision(program_id, command_key, command, intent)
+            return self._admit_decision(
+                program_id, command_key, command, intent, evidence_fresh_until=evidence_fresh_until
+            )
 
     def _admit_decision(
         self,
@@ -476,6 +491,8 @@ class SQLiteProgramStore:
         intent: tuple[str, str, dict[str, object]] | None,
         *,
         retained_bytes: int = 0,
+        rejected_claim: WorkClaim | None = None,
+        evidence_fresh_until: int | None = None,
     ) -> Program:
         self._assert_writer_thread()
         self._validate_program_id(program_id)
@@ -495,7 +512,10 @@ class SQLiteProgramStore:
                     raise OperationConflict("duplicate command has no matching atomically admitted intent")
             return duplicate
         current = self._load_head(program_id)
-        self._check_ownership_command(program_id, command)
+        self._check_ownership_command(program_id, command, rejected_claim=rejected_claim)
+        self._require_fresh_evidence(
+            program_id, evidence_fresh_until, "start" if isinstance(command, StartAttempt) else "acceptance"
+        )
         next_program = current.apply(command)
         if isinstance(command, SatisfyWorkUnit) and self._work_binding(program_id) is not None:
             self.check_work_authority(program_id)
@@ -1739,8 +1759,18 @@ class SQLiteProgramStore:
                 },
             )
 
+    def _require_fresh_evidence(self, program_id: str, fresh_until: int | None, phase: str) -> None:
+        if fresh_until is not None and self.work_decision_time(program_id) > fresh_until:
+            raise BudgetRefused(f"required evidence expired during {phase} preflight")
+
     def accept_ordinary_preparation(
-        self, claim: WorkClaim, owner: str, subject: str, *, expected_revision: int | None = None
+        self,
+        claim: WorkClaim,
+        owner: str,
+        subject: str,
+        *,
+        expected_revision: int | None = None,
+        evidence_fresh_until: int | None = None,
     ) -> None:
         """Admit exact controller materialization before any worker dispatch, without claiming settlement."""
         self._assert_writer_thread()
@@ -1778,6 +1808,7 @@ class SQLiteProgramStore:
             ):
                 raise OwnershipConflict("exact original controller preparation before dispatch required")
             self._check_current_workspace_subject(claim, subject)
+            self._require_fresh_evidence(program.program_id, evidence_fresh_until, "preparation")
             self._write_work_record(
                 "ownership-prepared",
                 f"{claim.command_key}:{subject}",
@@ -2624,7 +2655,9 @@ class SQLiteProgramStore:
             item["operation"] == exclude_operation or self._resource_settled(item) for item in effects
         )
 
-    def _check_ownership_command(self, program_id: str, command: DomainCommandType) -> None:
+    def _check_ownership_command(
+        self, program_id: str, command: DomainCommandType, *, rejected_claim: WorkClaim | None = None
+    ) -> None:
         if isinstance(command, PrepareAttempt):
             self._check_workspace_claims(command.attempt)
             for item in self._work_records("ownership-claim"):
@@ -2649,7 +2682,11 @@ class SQLiteProgramStore:
                 ) is not None and not self._generic_resource_settled(known):
                     raise OwnershipConflict("fresh acceptance requires exact task and effect settlement proof")
             if claim is not None:
-                self._check_work_claim(claim, settled=not isinstance(command, StartAttempt))
+                self._check_work_claim(
+                    claim,
+                    authority=not (isinstance(command, FinishAttempt) and claim == rejected_claim),
+                    settled=not isinstance(command, StartAttempt),
+                )
                 if isinstance(command, StartAttempt) and any(
                     self._work_record("ownership-proof", f"{claim.command_key}:{stage}")
                     for stage in ("complete", "stop")
@@ -3580,10 +3617,99 @@ class SQLiteProgramStore:
                 raise BudgetRefused("completion has no original reservation")
             self._record_work_completion(reservation, evidence)
 
+    def commit_artifact_rejection(
+        self,
+        claim: WorkClaim,
+        revision: int,
+        effect_key: str,
+        request: dict[str, object],
+        data: bytes,
+    ) -> None:
+        """Atomically dispose of one exact settled artifact submission without renewing its lease."""
+        self._assert_writer_thread()
+        spec = claim.attempt
+        program_id, attempt_id, operation_id = spec.program_id, spec.attempt_id, claim.operation_id
+        rejection_id = f"rejection:{attempt_id}"
+        owner = request.get("owner_decision")
+        result = object_from(data)
+        subject = result.get("subject")
+        reference = "sha256:" + hashlib.sha256(data).hexdigest()
+        self.check_work_authority(program_id)
+        with (
+            self._gate,
+            self._workspace_cut(
+                (spec.workspace_reference,),
+                ((rejection_id, "rejected-result", data),),
+                subjects=() if owner is not None else (claim,),
+            ) as readings,
+            self._transaction(readings),
+        ):
+            program = self._load_head(program_id)
+            attempt = program.attempt(attempt_id)
+            reservation = self._work_record("reservation", operation_id)
+            pending = self.find_artifact(operation_id, "pending-owner-candidate")
+            if (
+                program.revision != revision
+                or program.spec.digest != spec.spec_digest
+                or attempt.spec != spec
+                or claim.mode is not HandoffMode.PULL
+                or not (spec.allocation_reference or "").startswith("artifact-pull-policy:")
+                or reservation is None
+                or reservation["program"] != program_id
+                or reservation["attempt"] != attempt_id
+                or attempt.status not in {AttemptStatus.EXECUTING, AttemptStatus.FINISHED}
+                or self.find_operation(f"acceptance:{attempt_id}") is not None
+                or (pending is None) != (owner is None)
+                or not isinstance(subject, dict)
+                or cast(dict[str, object], subject).get("attempt_digest") != spec.digest
+                or cast(dict[str, object], subject).get("spec_digest") != spec.spec_digest
+                or "satisfaction" in result
+                or request.get("manifest") != reference
+            ):
+                raise OperationConflict("rejection requires the current exact settled, unaccepted artifact Attempt")
+            self.check_work_authority(program_id)
+            self._check_report_revision(program_id)
+            self._check_work_claim(claim, authority=False, settled=True)
+            if pending is not None:
+                if (
+                    attempt.status is not AttemptStatus.FINISHED
+                    or not isinstance(owner, dict)
+                    or cast(dict[str, object], owner).get("owner") != program.spec.authority.owner_id
+                    or cast(dict[str, object], owner).get("pending") != hashlib.sha256(pending).hexdigest()
+                    or cast(dict[str, object], owner).get("accept") is not False
+                    or object_from(pending).get("subject") != subject
+                ):
+                    raise OperationConflict("owner rejection differs from the exact pending decision")
+            else:
+                self._check_claim_candidate(
+                    claim, hashlib.sha256(self.artifact(operation_id, "ownership-candidate")).hexdigest()
+                )
+            if attempt.status is AttemptStatus.EXECUTING:
+                self._admit_decision(
+                    program_id,
+                    f"ordinary-finish:{attempt_id}",
+                    FinishAttempt(revision, claim.claimant, attempt_id),
+                    (rejection_id, effect_key, request),
+                    rejected_claim=claim,
+                )
+            else:
+                self._insert_intent(rejection_id, effect_key, request, allow_existing=owner is None)
+            self._finalize_artifact(rejection_id, "rejected-result", data)
+            self._record_work_completion(reservation, reference)
+
     def _resource_settled(self, reservation: dict[str, object]) -> bool:
         subject = self._settlement_subject(reservation)
         record = self._work_record("ownership-settlement", self._settlement_identity(subject, "trusted-profile"))
         return record is not None and all(record[key] == value for key, value in subject.items())
+
+    def artifact_check_settled(self, operation_id: str) -> bool:
+        self._assert_writer_thread()
+        reservation = self._work_record("reservation", operation_id)
+        return (
+            reservation is not None
+            and reservation["category"] == WorkKind.VERIFICATION.value
+            and self._resource_settled(reservation)
+        )
 
     def _validate_resource_settlement(self, record: dict[str, object], operation_id: str) -> None:
         reservation = self._work_record("reservation", cast(str, record["operation"]))
@@ -4132,7 +4258,7 @@ class SQLiteProgramStore:
             if (
                 manifest["format"] != "creatidy-kernel-sqlite-backup"
                 or type(manifest["schema_version"]) is not int
-                or manifest["schema_version"] not in (1, 2, 3, 4, 5, 6, 7)
+                or manifest["schema_version"] not in (1, 2, 3, 4, 5, 6, 7, 8)
             ):
                 raise ValueError("unsupported backup manifest")
             with (directory / "kernel.sqlite3").open("rb") as stream:
@@ -4497,6 +4623,8 @@ class SQLiteProgramStore:
             self._backup_before_schema_four(target_schema=6)
         if original_version in (1, 2, 3, 4, 5, 6):
             self._backup_before_schema_four(target_schema=7)
+        if original_version in (1, 2, 3, 4, 5, 6, 7):
+            self._backup_before_schema_four(target_schema=8)
         with self._transaction():
             version = cast(int, self._connection.execute("PRAGMA user_version").fetchone()[0])
             if version > SCHEMA_VERSION:
@@ -4522,6 +4650,9 @@ class SQLiteProgramStore:
             if version == 6:
                 self._migrate_6_to_7()
                 version = 7
+            if version == 7:
+                self._migrate_7_to_8()
+                version = 8
             if version != SCHEMA_VERSION:
                 raise UnsupportedSQLiteConfiguration(f"no migration path from schema version {version}")
             self._connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
@@ -4529,6 +4660,9 @@ class SQLiteProgramStore:
 
     def _migrate_6_to_7(self) -> None:
         """Fence older readers from qualified proposal authority."""
+
+    def _migrate_7_to_8(self) -> None:
+        """Fence older readers from external artifact and owner-acceptance authority."""
 
     def _backup_before_schema_four(self, *, target_schema: int = 4) -> None:
         # A content-qualified name reuses the same complete backup after an
@@ -4876,8 +5010,23 @@ class SQLiteProgramStore:
             return None
         if row["input_digest"] != input_digest:
             raise IdempotencyConflict("command key was already bound to different canonical input")
-        result_json = cast(str, row["result_json"])
-        if hashlib.sha256(result_json.encode("utf-8")).hexdigest() != row["result_digest"]:
+        return self._decode_command_result(cast(str, row["result_json"]), cast(str, row["result_digest"]))
+
+    def recorded_program_decision(self, command_key: str) -> Program | None:
+        """Read original admitted facts without applying the decision again."""
+        self._assert_writer_thread()
+        self._validate_command_key(command_key)
+        with self._gate:
+            row = self._connection.execute(
+                "SELECT result_json, result_digest FROM command_admissions WHERE command_key = ?", (command_key,)
+            ).fetchone()
+            if row is None:
+                return None
+            return self._decode_command_result(cast(str, row["result_json"]), cast(str, row["result_digest"]))
+
+    @staticmethod
+    def _decode_command_result(result_json: str, result_digest: str) -> Program:
+        if hashlib.sha256(result_json.encode("utf-8")).hexdigest() != result_digest:
             raise CorruptHistory("recorded command result digest does not match its contents")
         try:
             return program_from_json(result_json)

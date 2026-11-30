@@ -186,6 +186,10 @@ class WorkOwnership:
         """Check the live host composition, not durable producer identity."""
         return self._store is store
 
+    @property
+    def mode(self) -> HandoffMode:
+        return self._mode
+
     def _bound_caller(self, claim: WorkClaim) -> None:
         if (claim.mode, claim.profile, claim.resources) != (
             self._mode,
@@ -199,6 +203,12 @@ class WorkOwnership:
         if self._witness is not None and self._witness.scope_unknown:
             self._store.quarantine_work_claim(claim, None, "configured profile producer reports unknown/escaped scope")
             raise OwnershipConflict("configured profile scope unknown; retained durable quarantine")
+
+    def authenticate_report(self, claim: WorkClaim, worker: Principal) -> None:
+        """Authenticate the requester without observing, extending or requiring a live lease."""
+        if worker.role != "worker" or worker != self._principal:
+            raise OwnershipConflict("report requires the original authenticated claimant")
+        self._bound_caller(claim)
 
     def _owner(self) -> str:
         if self._principal.role != "owner":
@@ -322,10 +332,14 @@ class WorkOwnership:
         else:
             self._store.reconcile_claim_workspace(claim, owner, subject, evidence, expected_revision=expected_revision)
 
-    def submit(self, claim: WorkClaim, *, expected_revision: int | None = None) -> str:
+    def submit(
+        self, claim: WorkClaim, *, expected_revision: int | None = None, validate: Callable[[bytes], None] | None = None
+    ) -> str:
         self._caller(claim)
         self._store.check_work_claim(claim, settled=True)
         subject, snapshot = self._workspace.capture()
+        if validate is not None:
+            validate(snapshot)
         self._store.observe_claim_workspace(claim, subject, snapshot)
         if expected_revision is None:
             return self._store.submit_claim_candidate(claim, subject, snapshot)
