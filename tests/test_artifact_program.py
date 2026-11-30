@@ -165,6 +165,7 @@ def _settle(client: OrdinaryWorkClient, handoff: OrdinaryHandoff, receipt: str) 
         "changed-custody-scope",
         "interrupted-owner-acceptance",
         "interrupted-owner-rejection",
+        "owner-pending-report-after-expiry",
         "interrupted-technical-completion",
         "interrupted-rejection",
         "interrupted-owner-escalation",
@@ -258,6 +259,7 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, mon
     )
     ref = PolicyReference("fixture-external", "1", digest(b"fixture-policy-v1"))
     single_slot = scenario.startswith("interrupted-owner-") or scenario in {
+        "owner-pending-report-after-expiry",
         "interrupted-technical-completion",
         "lost-owner-escalation-reply",
         "lost-rejection-after-claim-expiry",
@@ -498,6 +500,8 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, mon
             with pytest.raises(IntakeRefused, match="no ready obligation"):
                 client.request("invalid-dataset-report", work_unit="report", lease_seconds=20)
             return
+        if scenario == "owner-pending-report-after-expiry":
+            evidence_until = now + 1
         assert _settle(client, dataset_work, "fixture-dataset-settled") == "awaiting_owner_acceptance"
         assert not store.load("sensor").satisfactions
         for blocked in ("dataset", "report"):
@@ -506,8 +510,37 @@ def test_tracker_free_artifact_program(sqlite_tmp_path: Path, scenario: str, mon
         before = store.history("sensor")
         vote = decision(store, client, dataset_work, "dataset-vote", True)
 
+    if scenario == "owner-pending-report-after-expiry":
+        now += 101
+        assert now < deadline
+
     with SQLiteProgramStore(db, boot_clock=boot_clock) as store:
         client = bind(store, "make-dataset", create=False)
+        if scenario == "owner-pending-report-after-expiry":
+            pending = client.pending_artifact(dataset_work)
+            assert client.report(dataset_work) == "awaiting_owner_acceptance"
+            assert client.report(dataset_work) == "awaiting_owner_acceptance"
+            assert client.pending_artifact(dataset_work) == pending
+            key = f"rejection:{dataset_work.attempt.attempt_id}"
+            assert store.find_operation(key) is None
+            with pytest.raises(IntakeRefused):
+                client.request(
+                    "premature-remediation",
+                    work_unit="dataset",
+                    lease_seconds=20,
+                    remediation_of=dataset_work.attempt.attempt_id,
+                )
+            with pytest.raises(ValueError):
+                client.decide_artifact(OWNER, dataset_work, vote)
+            assert store.find_operation(f"acceptance:{dataset_work.attempt.attempt_id}") is None
+            assert store.history("sensor") == before
+            reject = replace(vote, accept=False)
+            assert client.decide_artifact(OWNER, dataset_work, reject) == "rejected"
+            assert client.report(dataset_work) == "rejected"
+            assert store.find_artifact(key, "rejected-result") is not None
+            release_and_admit(store, client, dataset_work)
+            assert (review.calls, review.lookups, len(checks_seen)) == (1, 0, 1)
+            return
         if scenario in {"interrupted-owner-acceptance", "interrupted-owner-rejection"}:
             accepting = scenario == "interrupted-owner-acceptance"
             vote = replace(vote, accept=accepting)

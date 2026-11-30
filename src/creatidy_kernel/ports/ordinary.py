@@ -1888,6 +1888,9 @@ class OrdinaryWorkClient:
             if expected_revision is not None and historical.revision != expected_revision:
                 raise IntakeRefused("caller expected revision is stale")
             if owner_decision is None:
+                if app.store.find_artifact(claim.operation_id, "pending-owner-candidate") is not None:
+                    self._check_work(check_sources=False)
+                    return "awaiting_owner_acceptance"  # A worker report cannot disposition an owner-pending candidate.
                 recovery = self._recover_artifact_review(handoff, historical)
                 if recovery is not None:
                     return recovery
