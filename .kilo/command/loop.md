@@ -246,13 +246,15 @@ fresh conversation under AGENTS.md's "Independent Review — Conversational Inde
 policy, and return the existing structured JSON verdict/result.
 Any HEAD/base change invalidates approval and requires a new counted review.
 
-REQUEST_CHANGES: distinguish actionable implementation findings from infrastructure
-failure or unresolved reviewer judgment. Understand/reproduce actionable in-scope findings, remediate with
+Before acting on a current non-APPROVE, apply `/finish-pr`'s architecture assessment
+gate, including on reentry. Advice neither consumes a review ordinal nor authorizes
+merge. Follow `/finish-pr` to distinguish actionable findings, technical failures
+and unresolved judgment. Understand/reproduce actionable in-scope findings, remediate with
 appropriate regression evidence, validate, commit normally and push the SAME PR,
 then obtain a new whole-PR review. Never amend, squash, force-push or rewrite history
 to clean the loop. Every dispatched review consumes its reserved ordinal, including
 COMMENT and infrastructure-failed attempts; preserve all attempts in the ledger.
-For COMMENT/infrastructure failure, diagnose first and change the relevant environment,
+For review infrastructure failure, diagnose first and change the relevant environment,
 source acquisition, synthetic reproducer or authorized independent reviewer path
 before another attempt. Do not repeat an identical failed review. Reviewer failure is
 not an implementation finding; do not substitute implementer research for independent
