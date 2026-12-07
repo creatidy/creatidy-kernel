@@ -39,12 +39,15 @@ delivery; STOP_REVISE still requires an explicit owner decision, not a new PR/na
 2. Require the current PR branch to be clean and match MCP HEAD. Freeze exact
    HEAD, base and merge base before either remediation or review. A clean but
    ahead local branch is not the canonical PR HEAD; do not patch or push from it.
-   After these checks and ledger reconciliation, if a verified owner restart under
-   the review ceiling rule requires changes not yet made before the next review,
-   resume at step 5 with the retained findings, only if the applicable ceiling has
-   room for a fresh review. Revalidate those findings against the current subject;
-   use them for remediation, not as a current verdict. After remediation, return
-   through step 2 for fresh exact-subject CI and review.
+   After these checks and ledger reconciliation, if the ledger has an outstanding
+   current non-APPROVE, resume at step 4 with that original result and ordinal,
+   not at a new review. This includes a verified owner restart under the review
+   ceiling rule. If such a restart requires changes before the next review but
+   the retained review is now historical, resume at step 5 with the retained findings
+   only as evidence for the explicitly required changes, not as a current verdict
+   or assessment. Revalidate those findings against the current subject and edit
+   only if the applicable ceiling has room for a fresh review. After remediation,
+   return through step 2 for fresh exact-subject CI and review.
    Before any review, verify canonical CI has successfully run required
    `make check` and `make package-check` and audit on the exact delivery subject,
    including actual checkout and required step evidence, per validation.md. Missing,
@@ -64,23 +67,67 @@ delivery; STOP_REVISE still requires an explicit owner decision, not a new PR/na
    HEAD/base and whole-PR review instructions with this checkout path.
    Do not supply past findings, implementation reasoning or a requested outcome.
    The agent owns the result contract/model. Parse its JSON and require the exact
-   frozen SHAs and valid field types/verdict. Consume returned findings directly.
-   Recheck local HEAD/clean status; a changed or dirty checkout invalidates review.
+   frozen SHAs, valid field types/verdict and verdict semantics from `pr-reviewer`.
+   Record the original result under the reserved ordinal before acting on it.
    A missing native task/agent is a review-infrastructure failure: diagnose it and
    try an authorized independent read-only reviewer path with the same exact-HEAD
    contract, only through the same pre-dispatch checks and reservation above.
    Never self-review, lower the contract, or use an unapproved service.
-4. Re-fetch PR metadata and canonical develop. APPROVE with empty findings,
-   matching current HEAD/base SHAs, clean checkout, successful required validation
-   and still open/unmerged develop target yields READY_TO_MERGE / APPROVE. Never merge.
-   Changed HEAD/base invalidates approval. Classify every COMMENT or unusable verdict
-   as stale subject, infrastructure failure, evidence-backed uncertainty or finding.
-   Diagnose before continuing. An infrastructure failure consumes its ordinal but is
-   not a finding; change a relevant condition (review environment, sanitized inputs,
-   pinned-source acquisition, smaller offline reproducer or authorized independent
-   reviewer path) before another review. A new session/model alone is not a changed
-   condition. Do not repeat identical failed conditions; keep the same ordinal ledger.
-5. REQUEST_CHANGES: first check findings against accepted scope and authority.
+4. Revalidate the frozen subject: read the actual local branch and HEAD and
+   require a clean checkout on the selected PR branch at the frozen HEAD.
+   Re-fetch canonical PR metadata and `develop`; require the same open/unmerged
+   Kernel PR targeting `develop` with the same head ref, HEAD and base.
+   Validate a recovered review against the same result contract as a fresh review.
+   APPROVE with empty findings, matching current HEAD/base SHAs, clean checkout,
+   successful required validation and still open/unmerged develop target yields
+   READY_TO_MERGE / APPROVE. Never merge.
+   A valid current `APPROVE` never dispatches the architect. Changed subject or
+   missing, malformed or infrastructure-only review results go to technical
+   recovery in step 8, not to the architect. An infrastructure failure consumes
+   its ordinal but is not a finding.
+
+   For a valid current `REQUEST_CHANGES` or `COMMENT`, get architecture advice
+   before choosing a response. Recover a usable assessment for the exact original
+   result, or dispatch a fresh foreground native `task` with
+   `subagent_type: review-architect` in the same frozen checkout. First identify every finding and every material
+   judgment or finding in COMMENT limitations, retaining their original indices;
+   distinguish technical limitations from concerns without dropping mixed results.
+   Give the architect the original review JSON and ordinal, indexed concerns,
+   reviewer mandate, accepted issue and criteria, PR and exact HEAD/base/merge base,
+   relevant frozen diff excerpts, and Kernel source, contract and ADR references.
+   Supply pointers, not the desired answer. Record the pending attempt in the existing
+   ledger before dispatch so reentry cannot reset the retry allowance. Do not edit
+   or switch while it runs.
+
+   After return and before reusing a saved assessment, repeat the actual local
+   branch, HEAD and clean status check and the canonical PR and ref checks at the
+   start of step 4. A clean checkout at another HEAD or branch is stale, even if the
+   architect echoed the right SHAs. On mismatch, do not use the assessment; follow the
+   stale-subject recovery in step 8 without overwriting concurrent changes.
+   Validate fields, exact ordinal/SHAs/verdict, and allowed dispositions. Require
+   exactly one assessment per required original reference and reject unexpected
+   references. Accept an empty assessment list only when no concerns require one.
+   `NEEDS_EVIDENCE` must name verified facts, the gap and a concrete authorized check.
+   Reject technically blocked or incomplete assessments even when the JSON parses.
+   Record advice and technical attempts in the existing excluded ledger beside the
+   original result; bind reuse to the same issue, PR, ordinal, original result, frozen
+   subject and accepted criteria. The architect does not consume a whole-PR review
+   ordinal. Missing, invalid or incomplete advice is a class-A execution issue under
+   the blocker rules in `10-task-system.md`: diagnose the failure and allow at most
+   one materially changed authorized assessment retry on the same review, with the
+   same currentness checks. Otherwise return BLOCKED. Do not substitute self-assessment
+   or spend a fresh reviewer ordinal to bypass the gate.
+
+   Verify cited evidence and resolve obtainable evidence gaps before acting. Advice
+   is not a verdict or authorization. A verified genuine owner commitment follows
+   class-B escalation with options and consequences before further editing.
+   An out-of-mandate or immaterial concern does
+   not justify a patch. An evidenced in-scope defect goes to step 5. Do not
+   change accepted criteria or treat disagreement as approval. A current non-APPROVE
+   without an actionable defect or owner decision follows step 8. This same gate
+   applies when `/loop` invokes FINISH; standalone `/review-pr` is unchanged.
+5. Evidence-backed in-scope defect from REQUEST_CHANGES or COMMENT (or an explicitly
+   required historical restart change under step 2): check scope and authority.
    Genuine incompatible acceptance, architecture or material scope decisions
    yield OWNER_DECISION_NEEDED with concrete alternatives. Tool, environment, public-
    source access, dependency, filesystem and command failures are engineering blockers;
@@ -106,14 +153,20 @@ delivery; STOP_REVISE still requires an explicit owner decision, not a new PR/na
    especially substantial new semantic/architectural defects in A0 proofs. Never
    reset the issue delivery's review count or patch indefinitely. The ceiling is
    not a target: stop as soon as an owner decision is clearly required.
-8. COMMENT: distinguish stale/incomplete/tool failure from evidence-backed judgment
-   uncertainty and findings. Do not treat first-path failure as terminal. Attempt a
+8. Technical recovery and residual non-APPROVE: do not treat first-path failure as
+   terminal. Re-freeze the current authorized subject after a stale review or
+   assessment, preserving the ledger. For review infrastructure failure, change a
+   relevant condition (review environment, sanitized inputs, pinned-source acquisition,
+   smaller offline reproducer or authorized independent reviewer path). Attempt a
    bounded remediation with a changed relevant condition only when a fresh review is
    within the applicable ceiling, and reserve the next ordinal before dispatch.
-   Do not repeat the same failed inputs/environment. If no authorized route can
-   establish the verdict, return BLOCKED with exact missing capability and
-   remediation paths already attempted; if evidence exists but material judgment
-   cannot be resolved within accepted criteria, return OWNER_DECISION_NEEDED.
+   Do not repeat the same failed inputs/environment. A new session/model alone is
+   not a changed condition. For a valid assessed non-APPROVE without an authorized
+   patch, preserve the original verdict. Seek fresh independent review only after
+   a material change to evidence or relevant review conditions and within the same
+   ceiling. If no authorized route can establish approval, report BLOCKED with the
+   exact remaining evidence/capability gap and paths tried; use OWNER_DECISION_NEEDED
+   only when a genuine owner-controlled commitment remains.
 
 Return one final report: issue/PR URLs, every reviewed HEAD/base/verdict,
 review ordinals, remediation commits, final exact HEAD, validation/limitations and exactly one

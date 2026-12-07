@@ -549,6 +549,8 @@ class WorkflowContractTests(unittest.TestCase):
         )
         self.assertIn("After these checks and ledger reconciliation", prior_to_remediation)
         self.assertIn("only if the applicable ceiling has room for a fresh review", after)
+        self.assertIn("only as evidence for the explicitly required changes", after)
+        self.assertIn("outstanding current non-APPROVE, resume at step 4", prior_to_remediation)
         self.assertIn("return through step 2 for fresh exact-subject CI and review", after)
         dispatch_gate = after.split("Spawn a fresh foreground", 1)[0]
         self.assertIn("Before either native or alternate reviewer dispatch", dispatch_gate)
@@ -593,6 +595,82 @@ class WorkflowContractTests(unittest.TestCase):
             "never invent direct Git/REST integration or push to develop",
         ):
             self.assertIn(requirement, merge)
+
+    def test_architect_dispatch_follows_current_non_approval_only(self) -> None:
+        finish = text(".kilo/command/finish-pr.md")
+        gate = finish.split("4. Revalidate the frozen subject:", 1)[1].split("5. Evidence-backed", 1)[0]
+        markers = (
+            "read the actual local branch and HEAD",
+            "A valid current `APPROVE` never dispatches the architect",
+            "missing, malformed or infrastructure-only review results go to technical recovery",
+            "For a valid current `REQUEST_CHANGES` or `COMMENT`",
+            "subagent_type: review-architect",
+            "Verify cited evidence",
+        )
+        positions = [gate.index(marker) for marker in markers]
+        self.assertEqual(positions, sorted(positions))
+        self.assertNotIn("review-architect", text(".kilo/command/review-pr.md"))
+        loop_finish = text(".kilo/command/loop.md").split("## FINISH", 1)[1].split("## MERGE", 1)[0]
+        self.assertIn("apply `/finish-pr`'s architecture assessment gate, including on reentry", loop_finish)
+
+    def test_architect_advice_preserves_scope_evidence_and_owner_authority(self) -> None:
+        architect = text(".kilo/agents/review-architect.md")
+        finish = text(".kilo/command/finish-pr.md")
+        for disposition, role_guard, finish_guard in (
+            ("IN_SCOPE_FIX", "correction permitted by the accepted contract", "in-scope defect goes to step 5"),
+            ("NO_MATERIAL_FINDING", "out of mandate or not material", "does not justify a patch"),
+            ("NEEDS_EVIDENCE", "concrete authorized check", "resolve obtainable evidence gaps before acting"),
+            ("OWNER_DECISION_NEEDED", "materially different options and their consequences", "class-B escalation"),
+        ):
+            with self.subTest(disposition=disposition):
+                self.assertIn(f"`{disposition}`:", architect)
+                self.assertIn(role_guard, architect)
+                self.assertIn(finish_guard, finish)
+        self.assertIn("particularly for hypothetical or historical cases", architect)
+        self.assertIn("clarifying or narrowing acceptance", architect)
+        self.assertIn("symptoms of a shared cause", architect)
+        self.assertIn("smallest coherent correction there", architect)
+        self.assertIn("Do not change accepted criteria or treat disagreement as approval", finish)
+
+    def test_architect_assessment_requires_current_subject_and_complete_coverage(self) -> None:
+        finish = text(".kilo/command/finish-pr.md")
+        gate = finish.split("subagent_type: review-architect", 1)[1].split("5. Evidence-backed", 1)[0]
+        for requirement in (
+            "After return and before reusing a saved assessment",
+            "actual local branch, HEAD and clean status check and the canonical PR and ref checks",
+            "A clean checkout at another HEAD or branch is stale",
+            "exact ordinal/SHAs/verdict, and allowed dispositions",
+            "exactly one assessment per required original reference and reject unexpected references",
+            "empty assessment list only when no concerns require one",
+            "Reject technically blocked or incomplete assessments even when the JSON parses",
+            "existing excluded ledger beside the original result",
+            "same issue, PR, ordinal, original result, frozen subject and accepted criteria",
+            "does not consume a whole-PR review ordinal",
+            "one materially changed authorized assessment retry on the same review",
+            "Do not substitute self-assessment or spend a fresh reviewer ordinal to bypass the gate",
+        ):
+            with self.subTest(requirement=requirement):
+                self.assertIn(requirement, gate)
+
+    def test_architect_has_an_explicit_read_only_allowlist(self) -> None:
+        header = (ROOT / ".kilo/agents/review-architect.md").read_text().split("---", 2)[1]
+        for guard in (
+            "mode: subagent",
+            '  "*": deny',
+            '    "*.env*": deny',
+            '    "*.task_progress.md": deny',
+            "external_directory: deny",
+        ):
+            self.assertIn(guard, header)
+        self.assertEqual(
+            {line for line in header.splitlines() if line.strip().endswith(": allow")},
+            {
+                '    "*": allow',
+                '  "forgejo-mcp_get_issue_by_index": allow',
+                '  "forgejo-mcp_list_issue_comments": allow',
+                '  "forgejo-mcp_get_pull_request_by_index": allow',
+            },
+        )
 
     def test_pre_merge_label_exclusion_returns_to_selection_without_termination(self) -> None:
         loop = text(".kilo/command/loop.md")
