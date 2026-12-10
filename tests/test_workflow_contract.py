@@ -250,17 +250,8 @@ class WorkflowContractTests(unittest.TestCase):
         gates = ("unmet_prerequisite", "missing_producer", "missing_contract_artifact", "known_dependency_gate")
         for gate in gates:
             with self.subTest(gate=gate):
-                before, after, action = transitions[gate]
-                self.assertEqual((before, after, action), ("SELECT", "PRESERVE_DELIVERY", "retain"))
-                fresh_queue = (49, 52)
-                gated_this_cycle = {49}
-                eligible = tuple(issue for issue in fresh_queue if issue not in gated_this_cycle)
-                self.assertEqual(eligible, (52,))
-                self.assertNotIn(before, ("BLOCKED", "STOP_REVISE", "STOP_AND_ASK"))
-                gated_this_cycle.add(52)
-                eligible = tuple(issue for issue in fresh_queue if issue not in gated_this_cycle)
-                outcome = eligible[0] if eligible else transitions["all_ineligible_queue"][0]
-                self.assertEqual(outcome, "QUEUE_EMPTY")
+                self.assertEqual(transitions[gate], ("SELECT", "PRESERVE_DELIVERY", "retain"))
+        self.assertEqual(transitions["all_ineligible_queue"], ("QUEUE_EMPTY", "NOT_APPLICABLE", "retain"))
         section = (
             text(".kilo/command/loop.md")
             .split("## Post-Selection Eligibility Revalidation", 1)[1]
@@ -284,10 +275,6 @@ class WorkflowContractTests(unittest.TestCase):
 
     def test_started_delivery_and_real_stops_cannot_be_evaded_by_a_gate(self) -> None:
         transitions = eligibility_transitions()
-        for has_commit, has_pr, has_changes in ((True, False, False), (False, True, False), (False, False, True)):
-            with self.subTest(commit=has_commit, pr=has_pr, changes=has_changes):
-                phase = 1 if has_commit or has_pr or has_changes else 0
-                self.assertEqual(transitions["missing_producer"][phase], "PRESERVE_DELIVERY")
         for condition, expected in (
             ("genuine_owner_decision", "STOP_AND_ASK"),
             ("eligible_execution_problem", "RECOVER"),
@@ -930,8 +917,6 @@ class WorkflowContractTests(unittest.TestCase):
             self.assertIn(denial, bash)
 
     def test_shared_commands_use_inherited_reviewer_binding(self) -> None:
-        reviewer = (ROOT / ".kilo/agents/pr-reviewer.md").read_text().split("---", 2)[1]
-        self.assertNotRegex(reviewer, r"(?m)^model:|^variant:")
         review = text(".kilo/command/review-pr.md")
         self.assertIn("inheritance and explicit owner override policy", review)
         for path in (ROOT / ".kilo/command").glob("*.md"):

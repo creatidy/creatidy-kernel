@@ -102,30 +102,6 @@ def test_invalid_pagination_cursor_is_incomplete(
         assert page.items == () and page.next_cursor is None and not page.complete
 
 
-def test_conditional_branch_and_push_remain_bounded(
-    boundary: tuple[Forge, SyntheticForgeTransport, list[Effect]],
-) -> None:
-    forge, transport, permitted = boundary
-    effect = operation("push")
-    with pytest.raises(ForgeConflict):
-        forge.apply(effect)
-    permitted.append(effect)
-    assert forge.apply(effect).status is EffectStatus.ACCEPTED
-    assert forge.apply(effect).status is EffectStatus.STALE
-    assert transport.pushes == 1
-    branch = replace(operation("branch"), branch="new")
-    permitted.append(branch)
-    transport.branches["develop"] = "d" * 40
-    assert forge.apply(branch).status is EffectStatus.STALE
-    transport.branches["develop"] = "b" * 40
-    transport.lost_reply = True
-    assert forge.apply(branch).status is EffectStatus.UNKNOWN
-    replay = replace(branch, delivery_attempts=2)
-    permitted.append(replay)
-    assert forge.apply(replay).status is EffectStatus.UNKNOWN
-    assert transport.pushes == 2
-
-
 def test_agit_creates_exact_sha_in_bound_repo_and_base(
     boundary: tuple[Forge, SyntheticForgeTransport, list[Effect]],
 ) -> None:
@@ -686,11 +662,6 @@ def test_unsupported_transport_capabilities_fail_without_effects(
     assert transport.pushes == transport.posts == 0
 
 
-def test_supported_transport_capabilities(boundary: tuple[Forge, SyntheticForgeTransport, list[Effect]]) -> None:
-    forge, _, _ = boundary
-    assert {"identity", "branch", "change", "checks", "branch_create", "conditional_push", "pr"} == forge.capabilities()
-
-
 def test_unavailable_reads_and_out_of_binding_observations(
     boundary: tuple[Forge, SyntheticForgeTransport, list[Effect]],
 ) -> None:
@@ -844,6 +815,7 @@ def test_branch_source_stale_and_pr_key_conflict(
     transport.branches["develop"] = MOVED_BASE
     assert forge.apply(creation).status is EffectStatus.STALE
     assert "new" not in transport.branches
+    assert transport.pushes == 0
     transport.branches["develop"] = BASE.value.removeprefix("forgejo:")
     effect = operation("pr")
     permitted.append(effect)

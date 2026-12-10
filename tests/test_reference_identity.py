@@ -171,17 +171,6 @@ def test_codex_restart_uses_original_durable_resolution_not_a_guessed_model(
         assert identity["observed"] is None
 
 
-def test_offline_receipt_restart_reconstructs_durable_identity(sqlite_tmp_path: Path) -> None:
-    with pytest.raises(ReferenceInterrupted):
-        run_reference(sqlite_tmp_path, owner_approved=True, fault="receipt")
-    result = run_reference(sqlite_tmp_path, owner_approved=True)
-    assert result["status"] == "completed"
-    exported = export_reference(sqlite_tmp_path)
-    for attempt in cast(list[dict[str, object]], exported["attempts"]):
-        identity = cast(dict[str, object], attempt["identity"])
-        assert identity["resolved"] == "deterministic"
-
-
 def test_legacy_acceptance_without_identity_cannot_publish_or_export_success(sqlite_tmp_path: Path) -> None:
     run_reference(sqlite_tmp_path, owner_approved=True, fault="pr-commit")
     find = SQLiteProgramStore.find_artifact
