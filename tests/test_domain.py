@@ -1355,22 +1355,18 @@ def test_copy_subclass_and_reinitialization_cannot_change_pinned_intent() -> Non
     assert program.spec.initial_inputs == (SEED,)
 
 
-def test_attempt_effective_inputs_are_frozen_even_after_spec_amendment() -> None:
+def test_new_attempt_pins_newly_approved_inputs_without_mutating_previous_attempt() -> None:
     done = finished(active())
     old_inputs = done.attempt("a1").spec.effective_inputs
     with pytest.raises(FrozenInstanceError):
         done.attempt("a1").spec.effective_inputs = ()  # type: ignore[misc]
-    amended = amend(done, initial_inputs=(InputBinding("seed", "ref:new-seed"),))
-    assert amended.attempt("a1").spec.effective_inputs == old_inputs
-    assert amended.resolved_inputs("first") != old_inputs
-
-
-def test_new_attempt_pins_newly_approved_inputs_without_mutating_previous_attempt() -> None:
-    done = finished(active())
-    revised = amend(done, initial_inputs=(InputBinding("seed", "ref:approved-v2"),))
+    new_inputs = (InputBinding("seed", "ref:approved-v2"),)
+    revised = amend(done, initial_inputs=new_inputs)
+    assert revised.attempt("a1").spec.effective_inputs == old_inputs == (SEED,)
+    assert revised.resolved_inputs("first") == new_inputs
     retry = prepared(revised, "first", "a2")
-    assert retry.attempt("a1").spec.effective_inputs == (SEED,)
-    assert retry.attempt("a2").spec.effective_inputs == (InputBinding("seed", "ref:approved-v2"),)
+    assert retry.attempt("a1").spec.effective_inputs == old_inputs
+    assert retry.attempt("a2").spec.effective_inputs == new_inputs
     assert retry.attempt("a1").spec.spec_revision == 1
     assert retry.attempt("a2").spec.spec_revision == 2
 

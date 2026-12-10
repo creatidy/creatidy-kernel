@@ -40,6 +40,11 @@ def test_restart_boundaries(sqlite_tmp_path: Path, monkeypatch: pytest.MonkeyPat
     assert result["status"] == "completed"
     with SQLiteProgramStore(sqlite_tmp_path / "kernel.sqlite3") as store:
         assert store.operation("runtime:reference:first").attempts == 1
+    if fault == "receipt":
+        attempts = cast(list[dict[str, object]], export_reference(sqlite_tmp_path)["attempts"])
+        assert len(attempts) == 2
+        for attempt in attempts:
+            assert cast(dict[str, object], attempt["identity"])["resolved"] == "deterministic"
 
 
 def test_lost_context_does_not_advance_or_retry(sqlite_tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

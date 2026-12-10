@@ -49,6 +49,37 @@ owner-selected and unmerged; standalone review remains read-only.
 
 ## Test And CI Discipline
 
+### Testing Policy
+
+- Write the minimum sufficient set of reliable, maintainable tests. Each test must guard against a
+  plausible defect, regression or violation of an established contract. Test observable behavior,
+  requirements, invariants, state transitions and meaningful failure modes, not incidental or private
+  implementation details merely because they are accessible.
+- Do not test static documentation, Markdown formatting, configuration literals, cron expressions,
+  dependencies or framework behavior unless they represent an explicit and meaningful contract.
+  Do not reproduce production logic in assertions. Avoid excessive mocking: proving mock setup or
+  call sequences is weak evidence unless the interaction itself is the observable contract.
+- Choose the strongest relevant verification at reasonable maintenance cost: unit, integration or
+  end-to-end testing, schema validation, static analysis or another existing check. Extend or reuse
+  existing tests first. Add test infrastructure, dependencies, fixtures or abstractions only for a
+  demonstrated need. Do not test hypothetical requirements or unsupported use cases.
+- Tests do not establish product requirements. Approved requirements and contracts take precedence
+  over incidental test behavior. Coverage percentages and counts of tests, assertions or passes do
+  not establish correctness by themselves.
+- Review tests for necessity, independence, reliability and maintenance cost, not just whether they
+  pass. Removing a redundant or low-value test is an improvement when meaningful evidence is retained.
+
+Before adding a test, answer:
+
+1. What plausible defect would this test detect?
+2. Why would that defect matter?
+3. Is the defect already detected by an existing verification mechanism?
+4. Is this the simplest reliable way to detect it?
+
+If the answers do not justify adding the test, do not add it.
+
+### Running Checks
+
 - Run focused checks during development. Canonical CI runs the complete required gates on the exact
   delivery subject; do not repeat the full suite locally merely before pushing or review. Run additional
   checks when needed to diagnose failures or prove requirements CI does not exercise.

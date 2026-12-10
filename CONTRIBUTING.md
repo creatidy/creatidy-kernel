@@ -74,10 +74,10 @@ new hard constraints must be explicitly supported or rejected rather than silent
 A0's resource proof and K1-K8 bounded foundations are historical deliveries, not the complete shared
 architecture. Follow one issue selected explicitly by the owner or under owner-invoked `/loop`, and
 the [coverage roadmap](docs/architecture/successor.md),
-not the historical private Engine v1 brief or an inferred execution queue. Add behavior/negative tests
-for each implemented invariant;
-do not claim that an architecture document is an implemented control. Tests use synthetic evidence,
-not credentials or private workload data. Runtime state/artifacts belong outside this source checkout.
+not the historical private Engine v1 brief or an inferred execution queue. Verify implemented invariants
+and meaningful failure paths under the [testing policy](AGENTS.md#testing-policy). Do not claim that an
+architecture document is an implemented control. Tests use synthetic evidence, not credentials or
+private workload data. Runtime state/artifacts belong outside this source checkout.
 
 Use existing dependencies/designs before inventing mechanisms. For substantial source reuse, verify
 the exact upstream revision/file license, preserve required copyright/license/NOTICE, mark modifications

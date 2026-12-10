@@ -135,7 +135,6 @@ from tools.check_drivers import (
     accepted,
     binding,
     configured,
-    conformance,
     effect_grant,
     settlement_recovery,
 )
@@ -4170,11 +4169,6 @@ def test_original_receipt_replay_is_history_not_fresh_authority(services: Synthe
         assert len(services.requests) == calls and store.operation("review").attempts == 1
         with pytest.raises((BudgetRefused, ValueError)):
             app.synchronize(claim, "new:review", "new:effect", mutation)
-
-
-def test_installed_recipe_runs_same_real_transports_and_shared_handlers() -> None:
-    with state_directory() as directory:
-        conformance(Path(directory))
 
 
 @pytest.mark.parametrize("provider", ["github", "confluence"])

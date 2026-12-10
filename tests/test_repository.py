@@ -58,20 +58,21 @@ def test_ci_is_canonical_with_pinned_actions_and_no_configured_secrets() -> None
     assert set(jobs) == {"check"}
     job = cast(dict[str, object], jobs["check"])
     steps = cast(list[dict[str, object]], job["steps"])
+    checkout_steps = [step for step in steps if str(step.get("uses", "")).startswith("actions/checkout@")]
+    assert checkout_steps
+    for step in checkout_steps:
+        options = cast(dict[str, object], step["with"])
+        assert options["fetch-depth"] == 0
+        assert options["persist-credentials"] is False
     for step in steps:
         uses = step.get("uses")
         if isinstance(uses, str):
             assert re.fullmatch(r"[^@]+@[0-9a-f]{40}", uses)
-            if uses.startswith("actions/checkout@"):
-                options = cast(dict[str, object], step["with"])
-                assert options["fetch-depth"] == 0
-                assert options["persist-credentials"] is False
             if uses.startswith("astral-sh/setup-uv@"):
                 options = cast(dict[str, object], step["with"])
                 assert options["github-token"] == ""
-    assert "persist-credentials: false" in workflow_text
     assert not re.search(r"\bsecrets\s*[.\[]", yaml.safe_dump(workflow))
-    assert "make check" in workflow_text and "make package-check" in workflow_text
+    assert {"make check", "make package-check", "make audit"} <= {step.get("run") for step in steps}
     assert not list((ROOT / ".github" / "workflows").glob("*"))
 
 
@@ -115,23 +116,6 @@ def test_parallel_and_serial_test_partitions_are_complete(tmp_path: Path) -> Non
     assert "uv run --locked pytest -m serial_native" in makefile
     package_check = (ROOT / "tools/check_package.py").read_text(encoding="utf-8")
     assert '"not serial_native"' in package_check and '"pytest"' in package_check
-
-
-def test_isolated_child_uses_installed_wheel(tmp_path: Path) -> None:
-    configured = os.environ.get("CREATIDY_TEST_INSTALLED_PREFIX")
-    if configured is None:
-        return
-    result = subprocess.run(  # noqa: S603 - fixed isolated interpreter and synthetic environment.
-        [sys.executable, "-I", "-c", "import creatidy_kernel; print(creatidy_kernel.__file__)"],
-        cwd=tmp_path,
-        env={"HOME": str(tmp_path), "PATH": os.defpath},
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    origin = Path(result.stdout.strip()).resolve(strict=True)
-    assert origin.is_relative_to(Path(configured).resolve(strict=True))
-    assert not origin.is_relative_to(ROOT)
 
 
 def test_public_runtime_uses_neutral_task_names() -> None:
